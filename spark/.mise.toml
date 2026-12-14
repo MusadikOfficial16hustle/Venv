@@ -1,0 +1,170 @@
+[tasks]
+build = "go build -tags=lightspark ./bin/operator"
+build-oss = "go build ./bin/operator"
+# Builds the custom golangci-lint binary (with the fmtlint and namelint plugins). mise reruns this only when a source is
+# newer than the binary: either plugin package or the pinned golangci-lint version (.custom-gcl.yml). So edits to a
+# plugin or a version bump rebuild automatically — no stale binary, no manual delete.
+lint-build = { sources = ["tools/fmtlint/*.go", "tools/namelint/*.go", ".custom-gcl.yml"], outputs = ["bin/golangci-lint-spark"], run = "golangci-lint custom" }
+# Builds entfieldlint ahead of running it, on the same sources/outputs caching as lint-build: `go run` re-links the
+# binary on every invocation, which costs more than the check itself does.
+entfieldlint-build = { sources = ["tools/entfieldlint/*.go", "tools/entfieldlint/cmd/entfieldlint/*.go"], outputs = ["bin/entfieldlint"], run = "go build -o bin/entfieldlint ./tools/entfieldlint/cmd/entfieldlint" }
+# golangci-lint runs last so extra CLI args (e.g. `mise lint --fix`) are appended to it, not entfieldlint.
+lint = { depends = ["lint-build", "entfieldlint-build"], run = "./bin/entfieldlint check && ./bin/golangci-lint-spark run" }
+# Sadly, `mise fmt` is a built in command
+format = "golangci-lint fmt"
+test-unit = """
+  GRIPMOCK=true \
+  GOFLAGS="-tags=lightspark" \
+  gotestsum \
+    --format testname \
+    $(go list -tags=lightspark ./... | grep -v -E 'so/grpc_test|so/grpc_test_internal|so/tree|so/security_test') \
+"""
+test-unit-oss = """
+  GRIPMOCK=true \
+  gotestsum \
+    --format testname \
+    $(go list ./... | grep -v -E 'so/grpc_test|so/grpc_test_internal|so/tree|so/security_test')
+"""
+test-grpc = """
+  gotestsum \
+    --format testname \
+    --packages="./so/grpc_test/... ./so/grpc_test_internal/..." \
+    -- \
+    -p 1 \
+    -tags=lightspark
+"""
+test-grpc-oss = """
+  gotestsum \
+    --format testname \
+    --packages="./so/grpc_test/... ./so/grpc_test_internal/..." \
+    -- \
+    -p 1
+"""
+test-grpc-k8s = """
+  SPARK_LOCAL_INGRESS_HOST=$(minikube ip) \
+  gotestsum \
+    --format testname \
+    --packages="./so/grpc_test/... ./so/grpc_test_internal/..." \
+    -- \
+    -p 1 \
+    -tags=lightspark
+"""
+test-grpc-k8s-dbg = """
+  SPARK_LOCAL_INGRESS_HOST=$(minikube ip) \
+  gotestsum \
+    --format standard-verbose \
+    --packages="./so/grpc_test/... ./so/grpc_test_internal/..." \
+    -- \
+    -p 1 \
+    -tags=lightspark
+"""
+test-grpc-k8s-oss = """
+  SPARK_LOCAL_INGRESS_HOST=$(minikube ip) \
+  gotestsum \
+    --format testname \
+    --packages="./so/grpc_test/... ./so/grpc_test_internal/..." \
+    -- \
+    -p 1
+"""
+# Ent field deprecation lint - checks that fields are deprecated before removal
+ent-field-lint = { depends = ["entfieldlint-build"], run = "./bin/entfieldlint check" }
+ent-field-diff = { depends = ["entfieldlint-build"], run = "./bin/entfieldlint diff" }
+
+[tasks.atlas-hash]
+dir = "so/ent"
+run = "atlas migrate hash --dir 'file://migrate/migrations'"
+
+[tasks.atlas-diff]
+dir = "so/ent"
+run = "atlas migrate diff \"$@\" --env local"
+
+[tasks.atlas-ephemeral-hash]
+dir = "so/entephemeral"
+run = "atlas migrate hash --dir 'file://migrate/migrations'"
+
+[tasks.atlas-ephemeral-diff]
+dir = "so/entephemeral"
+run = "atlas migrate diff \"$@\" --env local"
+
+# dbseed — populate transfers/transfer_senders/transfer_receivers with
+# prod-shaped synthetic data. See cmd/dbseed/README.md for details.
+#
+# All tasks honor DBSEED_DSN as the target DB (default is minikube SO 0).
+# Override to target another SO, e.g.:
+#   DBSEED_DSN="postgres://postgres:postgres@$(minikube ip):5432/sparkoperator_1?sslmode=disable" mise run dbseed-smoke
+
+[tasks.dbseed]
+dir = "cmd/dbseed"
+description = "Run the dbseed binary with arbitrary flags. Forwards $@."
+run = 'go run . $@'
+
+[tasks.dbseed-smoke]
+dir = "cmd/dbseed"
+description = "Seed ~10k rows into sparkoperator_0 for fast iteration on the generator pipeline."
+run = '''
+go run . \
+  -profile=smoke \
+  -truncate \
+  -dsn="${DBSEED_DSN:-postgres://postgres:postgres@$(minikube ip):5432/sparkoperator_0?sslmode=disable}"
+'''
+
+[tasks.dbseed-full]
+dir = "cmd/dbseed"
+description = "Seed the full prod-shaped ladder INCLUDING the SSP (~61M rows, ~15+ min) into sparkoperator_0."
+run = '''
+go run . \
+  -profile=full \
+  -truncate \
+  -dsn="${DBSEED_DSN:-postgres://postgres:postgres@$(minikube ip):5432/sparkoperator_0?sslmode=disable}"
+'''
+
+[tasks.dbseed-full-no-ssp]
+dir = "cmd/dbseed"
+description = "Seed the full ladder minus the SSP T1 wallet (~11.5M rows, ~2-4 min). Useful for fast iteration on partial-index and mid-tier behavior without paying the 25M-edge cost."
+run = '''
+go run . \
+  -profile=full-no-ssp \
+  -truncate \
+  -dsn="${DBSEED_DSN:-postgres://postgres:postgres@$(minikube ip):5432/sparkoperator_0?sslmode=disable}"
+'''
+
+[tasks.dbseed-realistic-ssp]
+dir = "cmd/dbseed"
+description = "Seed real SSP traffic shape (~24.5M rows: 92 mainnet + 64 regtest pending receivers on top of multi-million completed backdrops). Override DBSEED_DSN to target a different SO."
+run = '''
+go run . \
+  -profile=realistic_ssp \
+  -truncate \
+  -dsn="${DBSEED_DSN:-postgres://postgres:postgres@$(minikube ip):5432/sparkoperator_0?sslmode=disable}"
+'''
+
+[tasks.dbseed-stuck-user]
+dir = "cmd/dbseed"
+description = "Seed stuck-user backlog shape (~120k rows: 6 mainnet pubkeys, ≥99% TRANSFER+INITIATED). Override DBSEED_DSN to target a different SO."
+run = '''
+go run . \
+  -profile=stuck_user \
+  -truncate \
+  -dsn="${DBSEED_DSN:-postgres://postgres:postgres@$(minikube ip):5432/sparkoperator_0?sslmode=disable}"
+'''
+
+[tasks.dbseed-recover]
+dir = "cmd/dbseed"
+description = "Recover from a crashed dbseed run by replaying missing indexes/FKs via Ent's scoped schema migration."
+run = '''
+go run . \
+  -recover-schema \
+  -dsn="${DBSEED_DSN:-postgres://postgres:postgres@$(minikube ip):5432/sparkoperator_0?sslmode=disable}"
+'''
+
+[tasks.dbseed-snapshot]
+description = "pg_dump the seeded SO database to cmd/dbseed/snapshots/ (gitignored). Defaults to sparkoperator_0; override with DBSEED_DB=..."
+run = '''
+./cmd/dbseed/scripts/snapshot.sh --minikube "${DBSEED_DB:-sparkoperator_0}"
+'''
+
+[tasks.dbseed-restore]
+description = "pg_restore a snapshot into a fresh DB (drops and recreates). Usage: mise run dbseed-restore <snapshot-path>"
+run = '''
+./cmd/dbseed/scripts/restore.sh --minikube --drop "${DBSEED_DB:-sparkoperator_0}" "$1"
+'''

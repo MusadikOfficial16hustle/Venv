@@ -1,0 +1,2279 @@
+package handler
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	dbSql "database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"strings"
+	"time"
+
+	"entgo.io/ent/dialect/sql/sqlgraph"
+	"github.com/btcsuite/btcd/wire"
+	"github.com/lightsparkdev/spark/common/btcnetwork"
+	"github.com/lightsparkdev/spark/common/keys"
+	"github.com/lightsparkdev/spark/common/sighash"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	eciesgo "github.com/ecies/go/v2"
+	"github.com/google/uuid"
+	"github.com/lightsparkdev/spark/common"
+	bitcointransaction "github.com/lightsparkdev/spark/common/bitcoin_transaction"
+	"github.com/lightsparkdev/spark/common/bolt11"
+	"github.com/lightsparkdev/spark/common/logging"
+	secretsharing "github.com/lightsparkdev/spark/common/secret_sharing"
+	pbfrost "github.com/lightsparkdev/spark/proto/frost"
+	pbgossip "github.com/lightsparkdev/spark/proto/gossip"
+	pbspark "github.com/lightsparkdev/spark/proto/spark"
+	pbinternal "github.com/lightsparkdev/spark/proto/spark_internal"
+	"github.com/lightsparkdev/spark/so"
+	"github.com/lightsparkdev/spark/so/authn"
+	"github.com/lightsparkdev/spark/so/authz"
+	"github.com/lightsparkdev/spark/so/consensus"
+	"github.com/lightsparkdev/spark/so/ent"
+	"github.com/lightsparkdev/spark/so/ent/predicate"
+	"github.com/lightsparkdev/spark/so/ent/preimagerequest"
+	"github.com/lightsparkdev/spark/so/ent/preimageshare"
+	"github.com/lightsparkdev/spark/so/ent/preimagesharepartner"
+	st "github.com/lightsparkdev/spark/so/ent/schema/schematype"
+	enttransfer "github.com/lightsparkdev/spark/so/ent/transfer"
+	"github.com/lightsparkdev/spark/so/ent/transferpartner"
+	"github.com/lightsparkdev/spark/so/ent/treenode"
+	sparkerrors "github.com/lightsparkdev/spark/so/errors"
+	"github.com/lightsparkdev/spark/so/helper"
+	"github.com/lightsparkdev/spark/so/knobs"
+	"github.com/lightsparkdev/spark/so/partner"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+const (
+	maxQueryHTLCFilterValues = 1000
+)
+
+// LightningHandler is the handler for the lightning service.
+type LightningHandler struct {
+	config *so.Config
+}
+
+func lightningPaymentHashSpanOption(paymentHash []byte) trace.SpanStartOption {
+	return trace.WithAttributes(attribute.String("payment_hash", hex.EncodeToString(paymentHash)))
+}
+
+// NewLightningHandler returns a new LightningHandler.
+func NewLightningHandler(config *so.Config) *LightningHandler {
+	return &LightningHandler{config: config}
+}
+
+// StorePreimageShare stores the preimage share for the given payment hash.
+func (h *LightningHandler) StorePreimageShare(ctx context.Context, req *pbspark.StorePreimageShareRequest) error {
+	if req == nil {
+		return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("request is required"))
+	}
+	if req.GetPreimageShare() == nil {
+		return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("preimage share is nil"))
+	}
+	if len(req.GetPreimageShare().GetProofs()) == 0 {
+		return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("preimage share proofs is empty"))
+	}
+
+	// Do not require the authenticated session identity to match
+	// user_identity_public_key. LNURL and hosted Lightning providers may create
+	// invoices and store preimage shares on behalf of wallet users.
+	err := secretsharing.ValidateShare(
+		&secretsharing.VerifiableSecretShare{
+			FieldModulus: secp256k1.S256().N,
+			Threshold:    int(h.config.Threshold),
+			Index:        big.NewInt(int64(h.config.Index + 1)),
+			Share:        new(big.Int).SetBytes(req.GetPreimageShare().GetSecretShare()),
+			Proofs:       req.GetPreimageShare().GetProofs(),
+		},
+	)
+	if err != nil {
+		return sparkerrors.FailedPreconditionBadSignature(fmt.Errorf("unable to validate share: %w", err))
+	}
+
+	if _, err := bolt11.Parse(req.GetInvoiceString(), req.GetPaymentHash()); err != nil {
+		if errors.Is(err, bolt11.ErrPaymentHashMismatch) {
+			return sparkerrors.InvalidArgumentHashMismatch(err)
+		}
+		return sparkerrors.InvalidArgumentMalformedField(err)
+	}
+
+	tx, err := ent.GetDbFromContext(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get or create current tx for request: %w", err)
+	}
+	userIdentityPubKey, err := keys.ParsePublicKey(req.GetUserIdentityPublicKey())
+	if err != nil {
+		return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("unable to parse user identity public key: %w", err))
+	}
+	// No session-identity check here (see comment above): LNURL/hosted callers
+	// may store on behalf of the user. Apply the wallet kill switch on the
+	// affected user identity directly so an SSP cannot store shares for a
+	// frozen wallet.
+	if err := authz.EnforceWalletNotKillSwitched(ctx, userIdentityPubKey); err != nil {
+		return err
+	}
+	_, err = tx.PreimageShare.Create().
+		SetPaymentHash(req.GetPaymentHash()).
+		SetPreimageShare(req.GetPreimageShare().GetSecretShare()).
+		SetThreshold(int32(req.GetThreshold())).
+		SetInvoiceString(req.GetInvoiceString()).
+		SetOwnerIdentityPubkey(userIdentityPubKey).
+		Save(ctx)
+	if err != nil {
+		return fmt.Errorf("unable to store preimage share: %w", err)
+	}
+
+	if err := savePreimageSharePartner(ctx, tx, req.GetPaymentHash()); err != nil {
+		logging.GetLoggerFromContext(ctx).Sugar().Warnf("failed to save preimage share partner attribution: %v", err)
+	}
+
+	return nil
+}
+
+// StorePreimageShareV2 stores preimage shares for all SOs via a single coordinator call.
+// The coordinator decrypts and stores its own share, then fans out to other SOs via internal RPC.
+func (h *LightningHandler) StorePreimageShareV2(ctx context.Context, req *pbspark.StorePreimageShareV2Request) (retErr error) {
+	if req == nil {
+		return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("request is required"))
+	}
+
+	// Keep the same LNURL/provider invariant as StorePreimageShare: the caller
+	// may be a Lightning service storing shares for a user-owned invoice, so the
+	// request owner is not necessarily the authenticated session principal.
+	spanOpt := lightningPaymentHashSpanOption(req.GetPaymentHash())
+	flowStart := time.Now()
+	ctx, span := tracer.Start(ctx, "LightningHandler.StorePreimageShareV2", spanOpt)
+	defer func() {
+		endSpanWithError(span, retErr)
+		observeLightningFlow(ctx, lightningFlowStorePreimageShare, lightningFlowPathUnknown, flowStart, retErr)
+	}()
+
+	phaseStart := time.Now()
+	consensusCtx, consensusSpan := tracer.Start(ctx, "LightningHandler.StorePreimageShareV2.consensusExecute", spanOpt)
+	prepareReq := &pbinternal.StorePreimageSharePrepareRequest{OriginalRequest: req}
+	flow := &preimageShareCoordinatorFlow{
+		PreimageShareFlowHandler: NewPreimageShareFlowHandler(h.config),
+		prepareReq:               prepareReq,
+	}
+	engine, err := consensus.GetEngine(consensusCtx)
+	if err != nil {
+		endSpanWithError(consensusSpan, err)
+		return err
+	}
+	selection := helper.OperatorSelection{Option: helper.OperatorSelectionOptionAll}
+	_, err = engine.Execute(consensusCtx,
+		pbgossip.ConsensusOperationType_CONSENSUS_OPERATION_TYPE_STORE_PREIMAGE_SHARE,
+		&selection, flow)
+	endSpanWithError(consensusSpan, err)
+	observeLightningPhase(ctx, lightningFlowStorePreimageShare, lightningPhaseConsensusExecute, phaseStart, err)
+	if err != nil {
+		return fmt.Errorf("consensus store preimage share failed: %w", err)
+	}
+
+	// Save partner attribution on the coordinator only.
+	db, err := ent.GetDbFromContext(ctx)
+	if err != nil {
+		logging.GetLoggerFromContext(ctx).Sugar().Warnf("failed to get db context for preimage share partner attribution: %v", err)
+	} else if err := savePreimageSharePartner(ctx, db, req.GetPaymentHash()); err != nil {
+		logging.GetLoggerFromContext(ctx).Sugar().Warnf("failed to save preimage share partner attribution: %v", err)
+	}
+
+	return nil
+}
+
+// StorePreimageShareInternal handles the internal RPC from the coordinator to store a preimage share.
+func (h *LightningHandler) StorePreimageShareInternal(ctx context.Context, req *pbspark.StorePreimageShareV2Request) error {
+	return h.decryptAndStorePreimageShare(ctx, req)
+}
+
+func (h *LightningHandler) decryptAndStorePreimageShare(ctx context.Context, req *pbspark.StorePreimageShareV2Request) error {
+	if req == nil {
+		return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("request is required"))
+	}
+
+	ciphertext, ok := req.GetEncryptedPreimageShares()[h.config.Identifier]
+	if !ok {
+		return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("no encrypted preimage share found for SO %s", h.config.Identifier))
+	}
+
+	decryptionPrivateKey := eciesgo.NewPrivateKeyFromBytes(h.config.IdentityPrivateKey.Serialize())
+	plaintext, err := eciesgo.Decrypt(decryptionPrivateKey, ciphertext)
+	if err != nil {
+		return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("failed to decrypt preimage share: %w", err))
+	}
+
+	secretShare := &pbspark.SecretShare{}
+	if err := proto.Unmarshal(plaintext, secretShare); err != nil {
+		return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("failed to unmarshal preimage share: %w", err))
+	}
+
+	if len(secretShare.GetProofs()) == 0 {
+		return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("preimage share proofs is empty"))
+	}
+
+	if uint64(req.GetThreshold()) != h.config.Threshold {
+		return sparkerrors.FailedPreconditionInvalidState(fmt.Errorf("threshold mismatch: expected %d, got %d", h.config.Threshold, req.GetThreshold()))
+	}
+
+	err = secretsharing.ValidateShare(
+		&secretsharing.VerifiableSecretShare{
+			FieldModulus: secp256k1.S256().N,
+			Threshold:    int(h.config.Threshold),
+			Index:        big.NewInt(int64(h.config.Index + 1)),
+			Share:        new(big.Int).SetBytes(secretShare.GetSecretShare()),
+			Proofs:       secretShare.GetProofs(),
+		},
+	)
+	if err != nil {
+		return sparkerrors.FailedPreconditionBadSignature(fmt.Errorf("unable to validate share: %w", err))
+	}
+
+	if _, err := bolt11.Parse(req.GetInvoiceString(), req.GetPaymentHash()); err != nil {
+		if errors.Is(err, bolt11.ErrPaymentHashMismatch) {
+			return sparkerrors.InvalidArgumentHashMismatch(err)
+		}
+		return sparkerrors.InvalidArgumentMalformedField(err)
+	}
+
+	tx, err := ent.GetDbFromContext(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get db from context: %w", err)
+	}
+	userIdentityPubKey, err := keys.ParsePublicKey(req.GetUserIdentityPublicKey())
+	if err != nil {
+		return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("unable to parse user identity public key: %w", err))
+	}
+	// V2 also runs without a session-identity match (LNURL/hosted providers).
+	// Apply the wallet kill switch on the affected user identity directly.
+	if err := authz.EnforceWalletNotKillSwitched(ctx, userIdentityPubKey); err != nil {
+		return err
+	}
+	err = tx.PreimageShare.Create().
+		SetPaymentHash(req.GetPaymentHash()).
+		SetPreimageShare(secretShare.GetSecretShare()).
+		SetThreshold(int32(req.GetThreshold())).
+		SetInvoiceString(req.GetInvoiceString()).
+		SetOwnerIdentityPubkey(userIdentityPubKey).
+		OnConflictColumns(preimageshare.FieldPaymentHash).
+		DoNothing().
+		Exec(ctx)
+	if err != nil && !errors.Is(err, dbSql.ErrNoRows) {
+		return fmt.Errorf("unable to store preimage share: %w", err)
+	}
+
+	return nil
+}
+
+// savePreimageSharePartner associates the preimage share with the partner from
+// the request context. No-op if the partner JWT knob is disabled or no partner
+// info is present in context.
+func savePreimageSharePartner(ctx context.Context, db *ent.Client, paymentHash []byte) error {
+	if knobs.GetKnobsService(ctx).GetValue(knobs.KnobEnablePartnerJWT, 0) == 0 {
+		return nil
+	}
+
+	pInfo, ok := partner.GetPartnerInfoFromContext(ctx)
+	if !ok || pInfo.PartnerDBID == uuid.Nil {
+		return nil
+	}
+
+	share, err := db.PreimageShare.Query().Where(preimageshare.PaymentHash(paymentHash)).Only(ctx)
+	if err != nil {
+		return fmt.Errorf("unable to query preimage share for partner attribution: %w", err)
+	}
+
+	err = db.PreimageSharePartner.Create().
+		SetPartnerID(pInfo.PartnerDBID).
+		SetPreimageShareID(share.ID).
+		OnConflictColumns(preimagesharepartner.PreimageShareColumn).
+		Ignore().
+		Exec(ctx)
+	if err != nil && !errors.Is(err, dbSql.ErrNoRows) {
+		return fmt.Errorf("unable to save preimage share partner: %w", err)
+	}
+	return nil
+}
+
+// saveTransferPartnerFromPreimageShare looks up the partner attributed to the
+// preimage share and creates a corresponding transfer_partner record.
+// This is only called for non-hodl lightning receive (preimageShare != nil
+// implies REASON_RECEIVE), so the type is always LIGHTNING_RECEIVE.
+// No-op if the preimage share has no partner attribution.
+func saveTransferPartnerFromPreimageShare(ctx context.Context, preimageShare *ent.PreimageShare, transfer *ent.Transfer) error {
+	if preimageShare == nil {
+		return nil
+	}
+
+	if knobs.GetKnobsService(ctx).GetValue(knobs.KnobEnablePartnerJWT, 0) == 0 {
+		return nil
+	}
+
+	db, err := ent.GetDbFromContext(ctx)
+	if err != nil {
+		return fmt.Errorf("unable to get db from context: %w", err)
+	}
+
+	psp, err := db.PreimageSharePartner.Query().
+		Where(preimagesharepartner.HasPreimageShareWith(preimageshare.IDEQ(preimageShare.ID))).
+		Only(ctx)
+	if err != nil {
+		if ent.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("unable to query preimage share partner: %w", err)
+	}
+
+	partnerID, err := psp.QueryPartner().OnlyID(ctx)
+	if err != nil {
+		return fmt.Errorf("unable to query partner from preimage share partner: %w", err)
+	}
+
+	err = db.TransferPartner.Create().
+		SetPartnerID(partnerID).
+		SetTransferID(transfer.ID).
+		SetType(st.TransferPartnerTypeLightningReceive).
+		OnConflictColumns(transferpartner.TransferColumn).
+		Ignore().
+		Exec(ctx)
+	if err != nil && !errors.Is(err, dbSql.ErrNoRows) {
+		return fmt.Errorf("unable to save transfer partner: %w", err)
+	}
+
+	partner.RecordTransferPartnerWrite(ctx, st.TransferPartnerTypeLightningReceive)
+	return nil
+}
+
+func (h *LightningHandler) validateNodeOwnership(ctx context.Context, nodes []*ent.TreeNode) error {
+	if !h.config.IsAuthzEnforced() {
+		return nil
+	}
+
+	session, err := authn.GetSessionFromContext(ctx)
+	if err != nil {
+		return err
+	}
+
+	var mismatchedNodes []string
+	for _, node := range nodes {
+		if !node.OwnerIdentityPubkey.Equals(session.IdentityPublicKey()) {
+			mismatchedNodes = append(mismatchedNodes, node.ID.String())
+		}
+	}
+
+	if len(mismatchedNodes) > 0 {
+		return &authz.Error{
+			Code: authz.ErrorCodeIdentityMismatch,
+			Message: fmt.Sprintf("nodes [%s] are not owned by the authenticated identity public key %s",
+				strings.Join(mismatchedNodes, ", "),
+				session.IdentityPublicKey()),
+			Cause: nil,
+		}
+	}
+	return nil
+}
+
+func (h *LightningHandler) ValidateDuplicateLeaves(
+	ctx context.Context,
+	leavesToSend []*pbspark.UserSignedTxSigningJob,
+	directLeavesToSend []*pbspark.UserSignedTxSigningJob,
+	directFromCpfpLeavesToSend []*pbspark.UserSignedTxSigningJob,
+) error {
+	logger := logging.GetLoggerFromContext(ctx)
+	logger.Sugar().Infof(
+		"Validating duplicate leaves (to send: %d, direct to send: %d, direct from cpfp to send: %d)",
+		len(leavesToSend),
+		len(directLeavesToSend),
+		len(directFromCpfpLeavesToSend),
+	)
+	leavesMap := make(map[string]bool)
+	directLeavesMap := make(map[string]bool)
+	directFromCpfpLeavesMap := make(map[string]bool)
+	for i, leaf := range leavesToSend {
+		if leaf == nil {
+			return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("leaves_to_send[%d] is required", i))
+		}
+		if leavesMap[leaf.GetLeafId()] {
+			return sparkerrors.InvalidArgumentDuplicateField(fmt.Errorf("duplicate leaf id: %s", leaf.GetLeafId()))
+		}
+		leavesMap[leaf.GetLeafId()] = true
+	}
+	for i, leaf := range directLeavesToSend {
+		if leaf == nil {
+			return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("direct_leaves_to_send[%d] is required", i))
+		}
+		if directLeavesMap[leaf.GetLeafId()] {
+			return sparkerrors.InvalidArgumentDuplicateField(fmt.Errorf("duplicate leaf id: %s", leaf.GetLeafId()))
+		}
+		if !leavesMap[leaf.GetLeafId()] {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("leaf id %s not found in leaves to send", leaf.GetLeafId()))
+		}
+		directLeavesMap[leaf.GetLeafId()] = true
+	}
+	for i, leaf := range directFromCpfpLeavesToSend {
+		if leaf == nil {
+			return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("direct_from_cpfp_leaves_to_send[%d] is required", i))
+		}
+		if directFromCpfpLeavesMap[leaf.GetLeafId()] {
+			return sparkerrors.InvalidArgumentDuplicateField(fmt.Errorf("duplicate leaf id: %s", leaf.GetLeafId()))
+		}
+		if !leavesMap[leaf.GetLeafId()] {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("leaf id %s not found in leaves to send", leaf.GetLeafId()))
+		}
+		directFromCpfpLeavesMap[leaf.GetLeafId()] = true
+	}
+	return nil
+}
+
+type frostServiceClientConnection interface {
+	StartFrostServiceClient(h *LightningHandler) (pbfrost.FrostServiceClient, error)
+	Close()
+}
+
+type defaultFrostServiceClientConnection struct {
+	conn *grpc.ClientConn
+}
+
+func (f *defaultFrostServiceClientConnection) StartFrostServiceClient(h *LightningHandler) (pbfrost.FrostServiceClient, error) {
+	var err error
+
+	if f.conn != nil {
+		return nil, fmt.Errorf("frost service client already started")
+	}
+
+	f.conn, err = h.config.NewFrostGRPCConnection()
+	if err != nil {
+		return nil, fmt.Errorf("unable to connect to signer: %w", err)
+	}
+
+	return pbfrost.NewFrostServiceClient(f.conn), nil
+}
+
+func (f *defaultFrostServiceClientConnection) Close() {
+	// The only caller is a defer and doesn't handle errors
+	_ = f.conn.Close()
+}
+
+// validateLightningRefundExpectedSequence binds a client-provided preimage-swap
+// refund to the next canonical step in the leaf's exit ladder. Keep this in the
+// shared P2TR refund validator so both the V3 and V4 receive paths enforce the
+// same sequence before asking FROST to validate or sign anything.
+func validateLightningRefundExpectedSequence(transactionType string, tx *wire.MsgTx, node *ent.TreeNode, txType bitcointransaction.TxType) error {
+	cpfpTimelock, err := bitcointransaction.GetCpfpTimelockFromLeaf(node)
+	if err != nil {
+		return sparkerrors.InternalDataInconsistency(fmt.Errorf("unable to get current CPFP refund timelock for %s refund tx, tree_node id: %s: %w", transactionType, node.ID, err))
+	}
+	if _, err := bitcointransaction.ValidateSequence(cpfpTimelock, txType, tx.TxIn[0].Sequence); err != nil {
+		return wrapLeafValidationError(err, fmt.Sprintf("%s refund tx input 0 sequence does not match the expected exit ladder", transactionType), node.ID)
+	}
+	return nil
+}
+
+// validateLightningRefundParsedTxShape enforces the canonical Spark refund transaction
+// shape on client-supplied lightning refund transactions before they are FROST co-signed.
+// These fields are committed in the taproot sighash, so a non-canonical version or a
+// non-zero locktime would otherwise be signed verbatim and change when/how the resulting
+// refund can confirm on L1.
+func validateLightningRefundParsedTxShape(transactionType string, tx *wire.MsgTx, leafID uuid.UUID) error {
+	if tx.Version != 3 {
+		return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("%s refund tx version validation failed for tree_node id: %s: transaction version must be 3, got v%d", transactionType, leafID, tx.Version))
+	}
+	if tx.LockTime != 0 {
+		return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("%s refund tx locktime must be 0 for tree_node id: %s, got %d", transactionType, leafID, tx.LockTime))
+	}
+	return nil
+}
+
+func (h *LightningHandler) validateGetPreimageRequest(
+	ctx context.Context,
+	paymentHash []byte,
+	cpfpTransactions []*pbspark.UserSignedTxSigningJob,
+	directTransactions []*pbspark.UserSignedTxSigningJob,
+	directFromCpfpTransactions []*pbspark.UserSignedTxSigningJob,
+	amount *pbspark.InvoiceAmount,
+	counterpartyPubKey keys.Public,
+	destinations leafDestinations,
+	feeSats uint64,
+	reason pbspark.InitiatePreimageSwapRequest_Reason,
+	validateNodeOwnership bool,
+) error {
+	var invoiceAmountSats uint64
+	if amount != nil {
+		invoiceAmountSats = amount.GetValueSats()
+	}
+	return h.validateGetPreimageRequestWithFrostServiceClientFactory(ctx, &defaultFrostServiceClientConnection{}, paymentHash, cpfpTransactions, directTransactions, directFromCpfpTransactions, invoiceAmountSats, counterpartyPubKey, destinations, feeSats, reason, validateNodeOwnership)
+}
+
+// leafDestinations answers which key a given leaf's refund output must pay. v3 pays one
+// counterparty for the whole swap; v4 may pay different receivers per leaf.
+// Exactly one field carries the answer, and which one is set decides the mode: an unset single is
+// the zero key, which is never a real destination, and an unset perLeaf is nil. Both set or
+// neither set is a construction error rather than a silently-preferred field.
+type leafDestinations struct {
+	single  keys.Public
+	perLeaf map[string]keys.Public
+}
+
+func singleLeafDestination(destinationPubKey keys.Public) leafDestinations {
+	return leafDestinations{single: destinationPubKey}
+}
+
+// Keys are canonicalized here and on lookup: the wire leaf_id is not canonical, so keying on it
+// raw would let one leaf occupy two entries. An unparseable id passes through unchanged, matching
+// only an entry spelled the same way.
+func perLeafDestinations(destinations map[string]keys.Public) (leafDestinations, error) {
+	canonical := make(map[string]keys.Public, len(destinations))
+	for leafID, destination := range destinations {
+		key := canonicalLeafID(leafID)
+		if _, duplicate := canonical[key]; duplicate {
+			// Two spellings of one leaf would otherwise race: the winner is decided by Go's
+			// randomized map order, so operators preparing the same request could route the leaf
+			// to different receivers and disagree on what they prepared.
+			return leafDestinations{}, sparkerrors.InvalidArgumentDuplicateField(fmt.Errorf("leaf_id named more than once: %s", key))
+		}
+		canonical[key] = destination
+	}
+	return leafDestinations{perLeaf: canonical}, nil
+}
+
+func canonicalLeafID(leafID string) string {
+	parsed, err := uuid.Parse(leafID)
+	if err != nil {
+		return leafID
+	}
+	return parsed.String()
+}
+
+// routesPerLeaf reports the mode and rejects the two states no constructor produces, so a
+// hand-built value cannot pick a field by accident.
+func (d leafDestinations) routesPerLeaf() (bool, error) {
+	hasSingle := !d.single.Equals(keys.Public{})
+	hasPerLeaf := d.perLeaf != nil
+	switch {
+	case hasSingle && hasPerLeaf:
+		return false, sparkerrors.InternalObjectMalformedField(fmt.Errorf("leaf destinations set both a single destination and a per-leaf map"))
+	case !hasSingle && !hasPerLeaf:
+		return false, sparkerrors.InternalObjectMalformedField(fmt.Errorf("leaf destinations set neither a single destination nor a per-leaf map"))
+	default:
+		return hasPerLeaf, nil
+	}
+}
+
+// forLeaf fails closed on a leaf the map does not name: an unrouted leaf has no destination to
+// check against, and treating that as "anything goes" would let a caller move a leaf by leaving
+// it out.
+func (d leafDestinations) forLeaf(leafID string) (keys.Public, error) {
+	routesPerLeaf, err := d.routesPerLeaf()
+	if err != nil {
+		return keys.Public{}, err
+	}
+	if !routesPerLeaf {
+		return d.single, nil
+	}
+	destination, ok := d.perLeaf[canonicalLeafID(leafID)]
+	if !ok {
+		return keys.Public{}, sparkerrors.InvalidArgumentMissingField(fmt.Errorf("no receiver for leaf_id: %s", leafID))
+	}
+	return destination, nil
+}
+
+func validatePreimageSwapDestinationOutputs(
+	tx *wire.MsgTx,
+	destinationPubKey keys.Public,
+	allowEphemeralAnchor bool,
+	transactionType string,
+	leafID string,
+) (uint64, error) {
+	pubkeyScript, err := common.P2TRScriptFromPubKey(destinationPubKey)
+	if err != nil {
+		return 0, sparkerrors.InternalObjectMalformedField(fmt.Errorf("unable to extract pubkey from tx for %s leaf_id: %s: %w", transactionType, leafID, err))
+	}
+	if len(tx.TxOut) == 0 {
+		return 0, sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("%s tx vout out of bounds for leaf_id: %s", transactionType, leafID))
+	}
+	if !bytes.Equal(pubkeyScript, tx.TxOut[0].PkScript) {
+		return 0, sparkerrors.InvalidArgumentPublicKeyMismatch(fmt.Errorf("invalid %s destination pubkey for leaf_id: %s", transactionType, leafID))
+	}
+	outputValueSats, err := validateLightningRefundOutputValue(tx.TxOut[0].Value, transactionType, leafID)
+	if err != nil {
+		return 0, err
+	}
+
+	for i, output := range tx.TxOut[1:] {
+		outputIndex := i + 1
+		if output.Value < 0 {
+			return 0, sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("%s tx output %d has negative value for leaf_id: %s", transactionType, outputIndex, leafID))
+		}
+		if allowEphemeralAnchor && outputIndex == 1 && common.IsEphemeralAnchorOutput(output) {
+			continue
+		}
+		return 0, sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("unexpected extra %s tx output %d for leaf_id: %s", transactionType, outputIndex, leafID))
+	}
+
+	return outputValueSats, nil
+}
+
+func (h *LightningHandler) validateGetPreimageRequestWithFrostServiceClientFactory(
+	ctx context.Context,
+	frostServiceClientConnection frostServiceClientConnection,
+	paymentHash []byte,
+	cpfpTransactions []*pbspark.UserSignedTxSigningJob,
+	directTransactions []*pbspark.UserSignedTxSigningJob,
+	directFromCpfpTransactions []*pbspark.UserSignedTxSigningJob,
+	invoiceAmountSats uint64,
+	counterpartyPubKey keys.Public,
+	destinations leafDestinations,
+	feeSats uint64,
+	reason pbspark.InitiatePreimageSwapRequest_Reason,
+	validateNodeOwnership bool,
+) error {
+	// One parameter used to serve both the refund check and the duplicate guard, so this equality
+	// was structural; splitting them made divergence expressible and silent. Only per-leaf routing
+	// has cause to pay anyone but the counterparty.
+	routesPerLeaf, err := destinations.routesPerLeaf()
+	if err != nil {
+		return err
+	}
+	if !routesPerLeaf && !destinations.single.Equals(counterpartyPubKey) {
+		return sparkerrors.InternalObjectMalformedField(fmt.Errorf("single-destination routing must target the counterparty"))
+	}
+
+	// Validate input parameters
+	if len(paymentHash) != 32 {
+		return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("invalid payment hash length: %d bytes, expected 32 bytes", len(paymentHash)))
+	}
+
+	if len(cpfpTransactions) == 0 && len(directTransactions) == 0 && len(directFromCpfpTransactions) == 0 {
+		return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("at least one transaction type must be provided"))
+	}
+	if err := validateLightningRefundLeafIDs("cpfp_transactions", cpfpTransactions); err != nil {
+		return err
+	}
+	if err := validateLightningRefundLeafIDs("direct_transactions", directTransactions); err != nil {
+		return err
+	}
+	if err := validateLightningRefundLeafIDs("direct_from_cpfp_transactions", directFromCpfpTransactions); err != nil {
+		return err
+	}
+
+	// Validate transaction limits to prevent DoS
+	maxTransactionsPerRequest := int(knobs.GetKnobsService(ctx).GetValue(knobs.KnobSoMaxTransactionsPerRequest, 100))
+	totalTransactions := len(cpfpTransactions) + len(directTransactions) + len(directFromCpfpTransactions)
+	if totalTransactions > maxTransactionsPerRequest {
+		return sparkerrors.InvalidArgumentOutOfRange(fmt.Errorf("too many transactions: %d, maximum allowed: %d", totalTransactions, maxTransactionsPerRequest))
+	}
+
+	const defaultMaxParallelFrostValidationsPerRequest = 16
+	maxParallelFrostValidationsPerRequest := int(knobs.GetKnobsService(ctx).GetValue(
+		knobs.KnobSoMaxParallelFrostValidationsPerRequest,
+		defaultMaxParallelFrostValidationsPerRequest,
+	))
+	if maxParallelFrostValidationsPerRequest <= 0 {
+		maxParallelFrostValidationsPerRequest = defaultMaxParallelFrostValidationsPerRequest
+	}
+
+	// Step 0 Validate that there's no existing preimage request for this payment hash
+	tx, err := ent.GetDbFromContext(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get or create current tx for request: %w", err)
+	}
+	// Check for existing preimage requests (duplicate prevention)
+	preimageRequests, err := tx.PreimageRequest.Query().Where(
+		preimagerequest.PaymentHashEQ(paymentHash),
+		preimagerequest.ReceiverIdentityPubkeyEQ(counterpartyPubKey),
+		preimagerequest.StatusNEQ(st.PreimageRequestStatusReturned),
+	).WithTransfers().All(ctx)
+	if err != nil {
+		return fmt.Errorf("unable to get preimage request with paymentHash %x: %w ", paymentHash, err)
+	}
+	if len(preimageRequests) > 0 {
+		transfer, _ := preimageRequests[0].Edges.TransfersOrErr()
+		if transfer == nil {
+			return sparkerrors.AlreadyExistsDuplicateOperation(fmt.Errorf("preimage request already exists for paymentHash %x", paymentHash))
+		} else {
+			return sparkerrors.AlreadyExistsDuplicateOperation(fmt.Errorf("preimage request already exists for paymentHash %x and transferId %s", paymentHash, transfer.ID))
+		}
+	}
+
+	// Step 1 validate all signatures are valid
+	client, err := frostServiceClientConnection.StartFrostServiceClient(h)
+	if err != nil {
+		return fmt.Errorf("unable to start frost service client: %w", err)
+	}
+	defer frostServiceClientConnection.Close()
+
+	// frostValidationJob holds the data for a single FROST signature validation call.
+	type frostValidationJob struct {
+		request *pbfrost.ValidateSignatureShareRequest
+		wrapErr func(error) error
+	}
+
+	var nodes []*ent.TreeNode
+	jobs := make([]frostValidationJob, 0, len(cpfpTransactions)+len(directTransactions)+len(directFromCpfpTransactions))
+
+	// Phase 1 (serial): DB operations and sighash computation for all transaction types.
+	// DB operations share the same transaction and must remain serial.
+
+	// Collect CPFP validation jobs.
+	for i := range cpfpTransactions {
+		cpfpTransaction := cpfpTransactions[i]
+
+		if cpfpTransaction == nil {
+			return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("cpfp transaction is nil"))
+		}
+
+		// Validate leaf ID format
+		if len(cpfpTransaction.GetLeafId()) == 0 {
+			return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("leaf ID cannot be empty"))
+		}
+
+		nodeID, err := uuid.Parse(cpfpTransaction.GetLeafId())
+		if err != nil {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("unable to parse node id: %w", err))
+		}
+
+		if cpfpTransaction.GetSigningCommitments() == nil {
+			return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("signing commitments is nil for cpfpTransaction, leaf_id: %s", nodeID))
+		}
+
+		if cpfpTransaction.GetSigningNonceCommitment() == nil {
+			return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("signing nonce commitment is nil for cpfpTransaction, leaf_id: %s", nodeID))
+		}
+
+		// Validate raw transaction data
+		if len(cpfpTransaction.GetRawTx()) == 0 {
+			return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("raw transaction data cannot be empty for cpfpTransaction, leaf_id: %s", nodeID))
+		}
+
+		const MaxTransactionSize = 100000 // 100KB limit for individual transactions
+		if len(cpfpTransaction.GetRawTx()) > MaxTransactionSize {
+			return sparkerrors.InvalidArgumentOutOfRange(fmt.Errorf("raw transaction too large: %d bytes, maximum allowed: %d bytes for leaf_id: %s", len(cpfpTransaction.GetRawTx()), MaxTransactionSize, nodeID))
+		}
+
+		node, err := tx.TreeNode.Query().Where(treenode.IDEQ(nodeID)).ForUpdate().Only(ctx)
+		if err != nil {
+			return fmt.Errorf("unable to get cpfpTransaction tree_node with id: %s: %w", nodeID, err)
+		}
+		nodes = append(nodes, node)
+		if node.Status != st.TreeNodeStatusAvailable {
+			return sparkerrors.FailedPreconditionInvalidState(fmt.Errorf("node %v is not available: %v", node.ID, node.Status))
+		}
+		cpfpTx, err := common.TxFromRawTxBytes(node.RawTx)
+		if err != nil {
+			return fmt.Errorf("unable to get cpfpTx for cpfpTransaction, tree_node id: %s: %w", nodeID, err)
+		}
+
+		if err := common.ValidateBitcoinTxVersion(cpfpTx); err != nil {
+			return sparkerrors.InternalDataInconsistency(fmt.Errorf("cpfpTx version validation failed for tree_node id: %s: %w", nodeID, err))
+		}
+
+		cpfpRefundTx, err := common.TxFromRawTxBytes(cpfpTransaction.GetRawTx())
+		if err != nil {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("unable to get cpfp refund tx for cpfpTransaction, tree_node id: %s: %w", nodeID, err))
+		}
+
+		if err := validateLightningRefundParsedTxShape("cpfp", cpfpRefundTx, nodeID); err != nil {
+			return err
+		}
+
+		if len(cpfpRefundTx.TxIn) != 1 {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("cpfp refund tx should have exactly 1 input, got %d for tree_node id: %s", len(cpfpRefundTx.TxIn), nodeID))
+		}
+		if err := validateLightningRefundExpectedSequence("cpfp", cpfpRefundTx, node, bitcointransaction.TxTypeRefundCPFP); err != nil {
+			return err
+		}
+		expectedCpfpOutpoint := wire.OutPoint{Hash: cpfpTx.TxHash(), Index: 0}
+		if cpfpRefundTx.TxIn[0].PreviousOutPoint != expectedCpfpOutpoint {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("cpfp refund tx must spend from cpfp tx for tree_node id: %s", nodeID))
+		}
+
+		if len(cpfpTx.TxOut) == 0 {
+			return sparkerrors.InternalDataInconsistency(fmt.Errorf("cpfpTx vout out of bounds for cpfpTransaction, tree_node id: %s", nodeID))
+		}
+		cpfpSighash, err := sighash.FromTx(cpfpRefundTx, 0, cpfpTx.TxOut[0])
+		if err != nil {
+			return fmt.Errorf("unable to get cpfp sighash for cpfpTransaction, tree_node id: %s: %w", nodeID, err)
+		}
+
+		ownerPubKey := node.OwnerSigningPubkey
+		jobs = append(jobs, frostValidationJob{
+			request: &pbfrost.ValidateSignatureShareRequest{
+				Message:         cpfpSighash.Serialize(),
+				SignatureShare:  cpfpTransaction.GetUserSignature(),
+				Role:            pbfrost.SigningRole_USER,
+				VerifyingKey:    node.VerifyingPubkey.Serialize(),
+				PublicShare:     ownerPubKey.Serialize(),
+				Commitments:     cpfpTransaction.GetSigningCommitments().GetSigningCommitments(),
+				UserCommitments: cpfpTransaction.GetSigningNonceCommitment(),
+			},
+			wrapErr: func(err error) error {
+				return sparkerrors.FailedPreconditionBadSignature(fmt.Errorf("unable to validate cpfp signature share: %w, for tree_node id: %s, sighash: %s, user pubkey: %v", err, nodeID, cpfpSighash, ownerPubKey))
+			},
+		})
+	}
+
+	// Collect direct validation jobs.
+	for i := range directTransactions {
+		directTransaction := directTransactions[i]
+
+		if directTransaction == nil {
+			return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("direct transaction is nil"))
+		}
+
+		nodeID, err := uuid.Parse(directTransaction.GetLeafId())
+		if err != nil {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("unable to parse node id: %w", err))
+		}
+
+		if directTransaction.GetSigningCommitments() == nil {
+			return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("signing commitments is nil for directTransaction, leaf_id: %s", nodeID))
+		}
+
+		if directTransaction.GetSigningNonceCommitment() == nil {
+			return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("signing nonce commitment is nil for directTransaction, leaf_id: %s", nodeID))
+		}
+
+		node, err := tx.TreeNode.Get(ctx, nodeID)
+		if err != nil {
+			return fmt.Errorf("unable to get tree_node with id: %s: %w", nodeID, err)
+		}
+
+		directTx, err := common.TxFromRawTxBytes(node.DirectTx)
+		if err != nil {
+			return fmt.Errorf("unable to get directTx for directTransaction, tree_node id: %s: %w", nodeID, err)
+		}
+
+		if err := common.ValidateBitcoinTxVersion(directTx); err != nil {
+			return sparkerrors.InternalDataInconsistency(fmt.Errorf("directTx version validation failed for tree_node id: %s: %w", nodeID, err))
+		}
+
+		directRefundTx, err := common.TxFromRawTxBytes(directTransaction.GetRawTx())
+		if err != nil {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("unable to get direct refund tx for directTransaction, tree_node id: %s: %w", nodeID, err))
+		}
+
+		if err := validateLightningRefundParsedTxShape("direct", directRefundTx, nodeID); err != nil {
+			return err
+		}
+
+		if len(directRefundTx.TxIn) != 1 {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("direct refund tx should have exactly 1 input, got %d for tree_node id: %s", len(directRefundTx.TxIn), nodeID))
+		}
+		if err := validateLightningRefundExpectedSequence("direct", directRefundTx, node, bitcointransaction.TxTypeRefundDirect); err != nil {
+			return err
+		}
+		expectedDirectOutpoint := wire.OutPoint{Hash: directTx.TxHash(), Index: 0}
+		if directRefundTx.TxIn[0].PreviousOutPoint != expectedDirectOutpoint {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("direct refund tx must spend from direct tx for tree_node id: %s", nodeID))
+		}
+
+		if len(directTx.TxOut) == 0 {
+			return sparkerrors.InternalDataInconsistency(fmt.Errorf("direct tx vout out of bounds for directTransaction, tree_node id: %s", nodeID))
+		}
+		directSighash, err := sighash.FromTx(directRefundTx, 0, directTx.TxOut[0])
+		if err != nil {
+			return fmt.Errorf("unable to get direct sighash for directTransaction, tree_node id: %s: %w", nodeID, err)
+		}
+
+		ownerPubKey := node.OwnerSigningPubkey
+		jobs = append(jobs, frostValidationJob{
+			request: &pbfrost.ValidateSignatureShareRequest{
+				Message:         directSighash.Serialize(),
+				SignatureShare:  directTransaction.GetUserSignature(),
+				Role:            pbfrost.SigningRole_USER,
+				VerifyingKey:    node.VerifyingPubkey.Serialize(),
+				PublicShare:     ownerPubKey.Serialize(),
+				Commitments:     directTransaction.GetSigningCommitments().GetSigningCommitments(),
+				UserCommitments: directTransaction.GetSigningNonceCommitment(),
+			},
+			wrapErr: func(err error) error {
+				return sparkerrors.FailedPreconditionBadSignature(fmt.Errorf("unable to validate direct signature share: %w, for tree_node id: %s, sighash: %s, user pubkey: %v", err, nodeID, directSighash, ownerPubKey))
+			},
+		})
+	}
+
+	// Collect direct-from-cpfp validation jobs.
+	for i := range directFromCpfpTransactions {
+		directFromCpfpTransaction := directFromCpfpTransactions[i]
+		if directFromCpfpTransaction == nil {
+			return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("direct from cpfp transaction is nil"))
+		}
+
+		nodeID, err := uuid.Parse(directFromCpfpTransaction.GetLeafId())
+		if err != nil {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("unable to parse node id for directFromCpfpTransaction: %w", err))
+		}
+
+		if directFromCpfpTransaction.GetSigningCommitments() == nil {
+			return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("signing commitments is nil for directFromCpfpTransaction, leaf_id: %s", nodeID))
+		}
+
+		if directFromCpfpTransaction.GetSigningNonceCommitment() == nil {
+			return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("signing nonce commitment is nil for directFromCpfpTransaction, leaf_id: %s", nodeID))
+		}
+
+		node, err := tx.TreeNode.Get(ctx, nodeID)
+		if err != nil {
+			return fmt.Errorf("unable to get tree_node with id: %s for directFromCpfpTransaction: %w", nodeID, err)
+		}
+
+		cpfpTx, err := common.TxFromRawTxBytes(node.RawTx)
+		if err != nil {
+			return fmt.Errorf("unable to get cpfpTx for directFromCpfpTransaction, tree_node id: %s: %w", nodeID, err)
+		}
+
+		if err := common.ValidateBitcoinTxVersion(cpfpTx); err != nil {
+			return sparkerrors.InternalDataInconsistency(fmt.Errorf("cpfpTx version validation failed for directFromCpfpTransaction, tree_node id: %s: %w", nodeID, err))
+		}
+
+		directFromCpfpRefundTx, err := common.TxFromRawTxBytes(directFromCpfpTransaction.GetRawTx())
+		if err != nil {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("unable to get direct from cpfp refund tx for directFromCpfpTransaction, tree_node id: %s: %w", nodeID, err))
+		}
+
+		if err := validateLightningRefundParsedTxShape("direct from cpfp", directFromCpfpRefundTx, nodeID); err != nil {
+			return err
+		}
+
+		if len(directFromCpfpRefundTx.TxIn) != 1 {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("direct from cpfp refund tx should have exactly 1 input, got %d for tree_node id: %s", len(directFromCpfpRefundTx.TxIn), nodeID))
+		}
+		if err := validateLightningRefundExpectedSequence("direct from cpfp", directFromCpfpRefundTx, node, bitcointransaction.TxTypeRefundDirectFromCPFP); err != nil {
+			return err
+		}
+		expectedDirectFromCpfpOutpoint := wire.OutPoint{Hash: cpfpTx.TxHash(), Index: 0}
+		if directFromCpfpRefundTx.TxIn[0].PreviousOutPoint != expectedDirectFromCpfpOutpoint {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("direct from cpfp refund tx must spend from cpfp tx for tree_node id: %s", nodeID))
+		}
+
+		if len(cpfpTx.TxOut) == 0 {
+			return sparkerrors.InternalDataInconsistency(fmt.Errorf("direct from cpfp vout out of bounds for directFromCpfpTransaction, tree_node id: %s", nodeID))
+		}
+		directFromCpfpSighash, err := sighash.FromTx(directFromCpfpRefundTx, 0, cpfpTx.TxOut[0])
+		if err != nil {
+			return fmt.Errorf("unable to get direct from cpfp sighash for directFromCpfpTransaction, tree_node id: %s: %w", nodeID, err)
+		}
+
+		ownerPubKey := node.OwnerSigningPubkey
+		jobs = append(jobs, frostValidationJob{
+			request: &pbfrost.ValidateSignatureShareRequest{
+				Message:         directFromCpfpSighash.Serialize(),
+				SignatureShare:  directFromCpfpTransaction.GetUserSignature(),
+				Role:            pbfrost.SigningRole_USER,
+				VerifyingKey:    node.VerifyingPubkey.Serialize(),
+				PublicShare:     ownerPubKey.Serialize(),
+				Commitments:     directFromCpfpTransaction.GetSigningCommitments().GetSigningCommitments(),
+				UserCommitments: directFromCpfpTransaction.GetSigningNonceCommitment(),
+			},
+			wrapErr: func(err error) error {
+				return sparkerrors.FailedPreconditionBadSignature(fmt.Errorf("unable to validate direct from cpfp signature share: %w, for tree_node id: %s, sighash: %s, user pubkey: %v", err, nodeID, directFromCpfpSighash, ownerPubKey))
+			},
+		})
+	}
+
+	// Phase 2 (parallel): Run all FROST signature validations concurrently.
+	// Each ValidateSignatureShare call is an IPC call to the local Rust signer process;
+	// they are independent and safe to call concurrently.
+	// Limit in-flight calls to avoid per-request burst amplification.
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(maxParallelFrostValidationsPerRequest)
+	for i := range jobs {
+		job := jobs[i]
+		g.Go(func() error {
+			_, err := client.ValidateSignatureShare(gCtx, job.request)
+			if err != nil {
+				return job.wrapErr(err)
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+
+	if validateNodeOwnership {
+		err = h.validateNodeOwnership(ctx, nodes)
+		if err != nil {
+			return fmt.Errorf("unable to validate node ownership: %w", err)
+		}
+	}
+
+	// Step 2 validate the amount is correct and paid to the destination pubkey
+	var totalAmountSats uint64
+
+	// Validate CPFP transactions
+	for i := range cpfpTransactions {
+		cpfpTransaction := cpfpTransactions[i]
+		cpfpRefundTx, err := common.TxFromRawTxBytes(cpfpTransaction.GetRawTx())
+		if err != nil {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("unable to get cpfp refund tx: %w", err))
+		}
+
+		cpfpDestination, err := destinations.forLeaf(cpfpTransaction.GetLeafId())
+		if err != nil {
+			return err
+		}
+		amountSats, err := validatePreimageSwapDestinationOutputs(cpfpRefundTx, cpfpDestination, true, "cpfp", cpfpTransaction.GetLeafId())
+		if err != nil {
+			return err
+		}
+		if amountSats > math.MaxUint64-totalAmountSats {
+			return sparkerrors.InvalidArgumentOutOfRange(fmt.Errorf("cpfp refund output amount overflow"))
+		}
+		totalAmountSats += amountSats
+	}
+
+	// Validate direct transactions. Direct and direct-from-cpfp refunds are
+	// alternative spend paths for the same leaves as the cpfp refunds, so their
+	// amounts are intentionally not accumulated into totalAmountSats (that would
+	// double-count leaf value); only their destination and output shape are
+	// validated here.
+	for i := range directTransactions {
+		directTransaction := directTransactions[i]
+		directRefundTx, err := common.TxFromRawTxBytes(directTransaction.GetRawTx())
+		if err != nil {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("unable to get direct refund tx for directTransaction leaf_id: %s: %w", directTransaction.GetLeafId(), err))
+		}
+
+		directDestination, err := destinations.forLeaf(directTransaction.GetLeafId())
+		if err != nil {
+			return err
+		}
+		if _, err := validatePreimageSwapDestinationOutputs(directRefundTx, directDestination, false, "direct", directTransaction.GetLeafId()); err != nil {
+			return err
+		}
+	}
+
+	// Validate direct-from-cpfp transactions
+	for i := range directFromCpfpTransactions {
+		directFromCpfpTransaction := directFromCpfpTransactions[i]
+		directFromCpfpRefundTx, err := common.TxFromRawTxBytes(directFromCpfpTransaction.GetRawTx())
+		if err != nil {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("unable to get direct from cpfp refund tx for directFromCpfpTransaction leaf_id: %s: %w", directFromCpfpTransaction.GetLeafId(), err))
+		}
+
+		directFromCpfpDestination, err := destinations.forLeaf(directFromCpfpTransaction.GetLeafId())
+		if err != nil {
+			return err
+		}
+		if _, err := validatePreimageSwapDestinationOutputs(directFromCpfpRefundTx, directFromCpfpDestination, false, "direct from cpfp", directFromCpfpTransaction.GetLeafId()); err != nil {
+			return err
+		}
+	}
+
+	if reason == pbspark.InitiatePreimageSwapRequest_REASON_SEND {
+		if feeSats >= totalAmountSats {
+			return sparkerrors.InvalidArgumentOutOfRange(fmt.Errorf("fee exceeds total amount, fee: %d, total amount: %d", feeSats, totalAmountSats))
+		}
+
+		totalAmountSats -= feeSats
+	}
+	if invoiceAmountSats != 0 && totalAmountSats < invoiceAmountSats {
+		return sparkerrors.InvalidArgumentOutOfRange(fmt.Errorf("invalid amount, expected: %d or more, got: %d", invoiceAmountSats, totalAmountSats))
+	}
+	return nil
+}
+
+func validateLightningRefundOutputValue(value int64, txType string, leafID string) (uint64, error) {
+	if value <= 0 {
+		return 0, sparkerrors.InvalidArgumentOutOfRange(fmt.Errorf("%s refund tx output 0 value must be positive for leaf_id: %s, got: %d", txType, leafID, value))
+	}
+	return uint64(value), nil
+}
+
+// validatePreimageSwapPackageSize is the shared DoS cap for package-only
+// requests, mirroring the plain validator's KnobSoMaxTransactionsPerRequest.
+func validatePreimageSwapPackageSize(ctx context.Context, pkg *pbspark.TransferPackage) error {
+	maxTransactionsPerRequest := int(knobs.GetKnobsService(ctx).GetValue(knobs.KnobSoMaxTransactionsPerRequest, 100))
+	totalTransactions := len(pkg.GetLeavesToSend()) + len(pkg.GetDirectLeavesToSend()) + len(pkg.GetDirectFromCpfpLeavesToSend())
+	if totalTransactions > maxTransactionsPerRequest {
+		return sparkerrors.InvalidArgumentOutOfRange(fmt.Errorf("too many transactions: %d, maximum allowed: %d", totalTransactions, maxTransactionsPerRequest))
+	}
+	return nil
+}
+
+// validatePackageOnlySendRequest runs the request guards a transfer-less SEND
+// loses by skipping validateGetPreimageRequest (it has no P2TR refunds): payment-hash
+// shape, duplicate-request rejection, and amount sufficiency over the package leaves.
+func (h *LightningHandler) validatePackageOnlySendRequest(
+	ctx context.Context,
+	req *pbspark.InitiatePreimageSwapRequest,
+	inputs *preimageSwapInputs,
+	invoiceAmount *pbspark.InvoiceAmount,
+	receiverIdentityPubKey keys.Public,
+	validateNodeOwnership bool,
+) error {
+	// The payment hash keys the preimage request, so it must be a 32-byte sha256 digest.
+	if len(req.GetPaymentHash()) != 32 {
+		return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("invalid payment hash length: %d bytes, expected 32 bytes", len(req.GetPaymentHash())))
+	}
+
+	// Cap request size before the DB work below (ValidateTransferPackage's looser limit runs later).
+	if err := validatePreimageSwapPackageSize(ctx, req.GetTransferRequest().GetTransferPackage()); err != nil {
+		return err
+	}
+
+	// Reject a duplicate in-flight request up front; the partial unique index is the insert-time backstop.
+	tx, err := ent.GetDbFromContext(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get or create current tx for request: %w", err)
+	}
+	existing, err := tx.PreimageRequest.Query().Where(
+		preimagerequest.PaymentHashEQ(req.GetPaymentHash()),
+		preimagerequest.ReceiverIdentityPubkeyEQ(receiverIdentityPubKey),
+		preimagerequest.StatusNEQ(st.PreimageRequestStatusReturned),
+	).Exist(ctx)
+	if err != nil {
+		return fmt.Errorf("unable to get preimage request with paymentHash %x: %w", req.GetPaymentHash(), err)
+	}
+	if existing {
+		return sparkerrors.AlreadyExistsDuplicateOperation(fmt.Errorf("preimage request already exists for paymentHash %x", req.GetPaymentHash()))
+	}
+
+	// Every referenced leaf must exist; a short count means a nonexistent or duplicate leaf id.
+	leafIDs := make([]uuid.UUID, 0, len(inputs.packageCpfp))
+	for _, leaf := range inputs.packageCpfp {
+		id, err := uuid.Parse(leaf.GetLeafId())
+		if err != nil {
+			return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("unable to parse node id: %w", err))
+		}
+		leafIDs = append(leafIDs, id)
+	}
+	nodes, err := tx.TreeNode.Query().Where(treenode.IDIn(leafIDs...)).All(ctx)
+	if err != nil {
+		return fmt.Errorf("unable to load leaves for amount validation: %w", err)
+	}
+	if len(nodes) != len(leafIDs) {
+		return sparkerrors.InvalidArgumentMalformedField(
+			fmt.Errorf("preimage swap references %d leaves but only %d exist (nonexistent or duplicate leaf id)", len(leafIDs), len(nodes)))
+	}
+	// Leaves must be claimable; createTransfer's FOR-UPDATE check is the race guard.
+	for _, node := range nodes {
+		if err := leafAvailableStatus(node); err != nil {
+			return err
+		}
+	}
+	// Coordinator entrypoints set this to confirm the session owns the leaves.
+	if validateNodeOwnership {
+		if err := h.validateNodeOwnership(ctx, nodes); err != nil {
+			return fmt.Errorf("unable to validate node ownership: %w", err)
+		}
+	}
+
+	// Leaf values must cover invoice+fee. node.Value is server-authoritative (set at
+	// deposit, not client-supplied), so summing it is a trustworthy amount bound.
+	var totalAmountSats uint64
+	for _, node := range nodes {
+		if node.Value > math.MaxUint64-totalAmountSats {
+			return sparkerrors.InvalidArgumentOutOfRange(fmt.Errorf("leaf value amount overflow"))
+		}
+		totalAmountSats += node.Value
+	}
+	if req.GetFeeSats() >= totalAmountSats {
+		return sparkerrors.InvalidArgumentOutOfRange(fmt.Errorf("fee exceeds total amount, fee: %d, total amount: %d", req.GetFeeSats(), totalAmountSats))
+	}
+	totalAmountSats -= req.GetFeeSats()
+	if invoiceAmount.GetValueSats() != 0 && totalAmountSats < invoiceAmount.GetValueSats() {
+		return sparkerrors.InvalidArgumentOutOfRange(fmt.Errorf("invalid amount, expected: %d or more, got: %d", invoiceAmount.GetValueSats(), totalAmountSats))
+	}
+	return nil
+}
+
+func (h *LightningHandler) storeUserSignedTransactions(
+	ctx context.Context,
+	paymentHash []byte,
+	preimageShare *ent.PreimageShare,
+	cpfpTransactions []*pbspark.UserSignedTxSigningJob,
+	transfer *ent.Transfer,
+	status st.PreimageRequestStatus,
+	receiverIdentityPubKey keys.Public,
+	senderIdentityPubKey keys.Public,
+) (*ent.PreimageRequest, error) {
+	tx, err := ent.GetDbFromContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get or create current tx for request: %w", err)
+	}
+	preimageRequestMutator := tx.PreimageRequest.Create().
+		SetPaymentHash(paymentHash).
+		SetReceiverIdentityPubkey(receiverIdentityPubKey).
+		SetTransfers(transfer).
+		SetStatus(status).
+		SetSenderIdentityPubkey(senderIdentityPubKey)
+	if preimageShare != nil {
+		preimageRequestMutator.SetPreimageShares(preimageShare)
+	}
+	preimageRequest, err := preimageRequestMutator.Save(ctx)
+	if err != nil {
+		if sqlgraph.IsUniqueConstraintError(err) {
+			return nil, sparkerrors.AlreadyExistsDuplicateOperation(fmt.Errorf("preimage request already exists: %w", err))
+		}
+		return nil, fmt.Errorf("unable to create preimage request: %w", err)
+	}
+
+	// Store CPFP transactions
+	for i := range cpfpTransactions {
+		cpfpTransaction := cpfpTransactions[i]
+		cpfpCommitmentsBytes, err := proto.Marshal(cpfpTransaction.GetSigningCommitments())
+		if err != nil {
+			return nil, fmt.Errorf("unable to marshal signing commitments: %w", err)
+		}
+
+		transaction, err := common.TxFromRawTxBytes(cpfpTransaction.GetRawTx())
+		if err != nil {
+			return nil, fmt.Errorf("unable to get transaction: %w", err)
+		}
+
+		nodeID, err := uuid.Parse(cpfpTransaction.GetLeafId())
+		if err != nil {
+			return nil, fmt.Errorf("unable to parse node id: %w", err)
+		}
+		node, err := tx.TreeNode.Query().Where(treenode.IDEQ(nodeID)).ForUpdate().Only(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("unable to get node: %w", err)
+		}
+
+		var amount int64
+		for _, out := range transaction.TxOut {
+			if out.Value < 0 || out.Value > int64(node.Value) {
+				return nil, fmt.Errorf("invalid output value in the signed transaction, for leaf_id: %s, value: %d", cpfpTransaction.GetLeafId(), out.Value)
+			}
+			amount += out.Value
+		}
+
+		if amount != int64(node.Value) {
+			return nil, fmt.Errorf("amount mismatch in the signed transaction, for leaf_id: %s, expected: %d, got: %d", nodeID, node.Value, amount)
+		}
+
+		cpfpUserSignatureCommitmentBytes, err := proto.Marshal(cpfpTransaction.GetSigningNonceCommitment())
+		if err != nil {
+			return nil, fmt.Errorf("unable to marshal cpfp user signature commitment: %w", err)
+		}
+		_, err = tx.UserSignedTransaction.Create().
+			SetTransaction(cpfpTransaction.GetRawTx()).
+			SetUserSignature(cpfpTransaction.GetUserSignature()).
+			SetUserSignatureCommitment(cpfpUserSignatureCommitmentBytes).
+			SetSigningCommitments(cpfpCommitmentsBytes).
+			SetPreimageRequest(preimageRequest).
+			SetTreeNodeID(nodeID).
+			Save(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("unable to store user signed transaction: %w", err)
+		}
+
+		_, err = tx.TreeNode.UpdateOne(node).SetStatus(st.TreeNodeStatusTransferLocked).Save(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("unable to update node status: %w", err)
+		}
+	}
+	return preimageRequest, nil
+}
+
+// GetPreimageShare gets the preimage share for the given payment hash.
+// enforceLightningReceiveSender rejects a REASON_RECEIVE preimage swap whose sender
+// is not on the allowlist. Off by default, so it admits everyone until an operator
+// populates the allowlist and turns the gate on.
+//
+// Gates on the sender from the request rather than the session identity: participant
+// SOs get the prepare payload from the coordinator and have no user session. The key
+// is signature-bound by ValidateTransferPackage, so naming a key you do not hold
+// fails there.
+//
+// The rejection reuses the identity-mismatch response verbatim — same code, same
+// message, no error detail — so the allowlist cannot be enumerated by comparing
+// responses.
+func enforceLightningReceiveSender(ctx context.Context, senderIdentityPubKey keys.Public) error {
+	knobsService := knobs.GetKnobsService(ctx)
+	if knobsService.GetValue(knobs.KnobLightningReceiveSenderAllowlistEnabled, 0) <= 0 {
+		return nil
+	}
+	if knobsService.GetValueTarget(
+		knobs.KnobLightningReceiveAllowedSender, new(senderIdentityPubKey.ToHex()), 0,
+	) > 0 {
+		return nil
+	}
+	logging.GetLoggerFromContext(ctx).Warn(
+		"lightning receive sender not allowlisted",
+		zap.Stringer("identity_public_key", senderIdentityPubKey),
+	)
+	return status.Error(codes.PermissionDenied, "session identity does not match request identity")
+}
+
+func (h *LightningHandler) GetPreimageShare(
+	ctx context.Context,
+	req *pbspark.InitiatePreimageSwapRequest,
+	cpfpRefundSignatures map[string][]byte,
+	directRefundSignatures map[string][]byte,
+	directFromCpfpRefundSignatures map[string][]byte,
+	senderKeyTweakProofs map[string]*pbspark.SecretProof,
+) (preimageShareBytes []byte, retErr error) {
+	if req == nil {
+		return nil, sparkerrors.InvalidArgumentMissingField(fmt.Errorf("request is required"))
+	}
+	inputs, normErr := preimageSwapInputsFromRequest(req)
+	if normErr != nil {
+		return nil, normErr
+	}
+
+	spanOpt := lightningPaymentHashSpanOption(req.GetPaymentHash())
+	flowStart := time.Now()
+	ctx, span := tracer.Start(ctx, "LightningHandler.GetPreimageShare", spanOpt)
+	defer func() {
+		endSpanWithError(span, retErr)
+		observeLightningFlow(ctx, lightningFlowGetPreimageShare, lightningFlowPathUnknown, flowStart, retErr)
+	}()
+
+	var (
+		preimageShare               *ent.PreimageShare
+		receiverIdentityPubKey      keys.Public
+		invoiceAmount               *pbspark.InvoiceAmount
+		cpfpLeafRefundMap           map[string][]byte
+		directLeafRefundMap         map[string][]byte
+		directFromCpfpLeafRefundMap map[string][]byte
+		ownerIdentityPubKey         keys.Public
+		transferID                  uuid.UUID
+	)
+
+	phaseStart := time.Now()
+	validateCtx, validateSpan := tracer.Start(ctx, "LightningHandler.GetPreimageShare.validate", spanOpt)
+	validateErr := func() error {
+		if req.GetReason() == pbspark.InitiatePreimageSwapRequest_REASON_RECEIVE && req.GetFeeSats() != 0 {
+			return fmt.Errorf("fee is not allowed for receive preimage swap")
+		}
+		if req.GetReason() == pbspark.InitiatePreimageSwapRequest_REASON_RECEIVE {
+			senderIdentityPubKey, err := keys.ParsePublicKey(inputs.ownerIdentityPublicKey)
+			if err != nil {
+				return sparkerrors.InvalidArgumentMalformedKey(fmt.Errorf("unable to parse owner identity public key: %w", err))
+			}
+			if err := enforceLightningReceiveSender(validateCtx, senderIdentityPubKey); err != nil {
+				return err
+			}
+		}
+
+		var err error
+		receiverIdentityPubKey, err = keys.ParsePublicKey(req.GetReceiverIdentityPublicKey())
+		if err != nil {
+			return fmt.Errorf("unable to parse receiver identity public key: %w", err)
+		}
+		if req.GetReason() == pbspark.InitiatePreimageSwapRequest_REASON_RECEIVE {
+			tx, err := ent.GetDbFromContext(validateCtx)
+			if err != nil {
+				return fmt.Errorf("failed to get or create current tx for request: %w", err)
+			}
+			// For HODL invoices in lightning receive flow, preimageShare may not exist yet, the user will provide it later via ProvidePreimage
+			preimageShare, err = tx.PreimageShare.Query().Where(preimageshare.PaymentHash(req.GetPaymentHash())).First(validateCtx)
+			if err != nil {
+				if !ent.IsNotFound(err) {
+					return fmt.Errorf("unable to get preimage share for payment hash: %x: %w", req.GetPaymentHash(), err)
+				}
+			} else if !preimageShare.OwnerIdentityPubkey.Equals(receiverIdentityPubKey) {
+				return sparkerrors.InvalidArgumentPublicKeyMismatch(
+					fmt.Errorf("preimage share owner identity public key mismatch for payment hash: %x", req.GetPaymentHash()),
+				)
+			}
+		}
+
+		invoiceAmount = req.GetInvoiceAmount()
+		if preimageShare != nil {
+			storedInvoice, err := bolt11.Parse(preimageShare.InvoiceString, preimageShare.PaymentHash)
+			if err != nil {
+				return fmt.Errorf("unable to validate stored invoice: %w", err)
+			}
+			// For an amountless invoice, keep the caller-claimed amount, matching the
+			// 2PC flow handler's coordinator path.
+			if storedInvoice.MilliSatoshi() > 0 {
+				invoiceAmount = &pbspark.InvoiceAmount{
+					ValueSats: uint64(storedInvoice.MilliSatoshi() / 1000),
+					InvoiceAmountProof: &pbspark.InvoiceAmountProof{
+						Bolt11Invoice: preimageShare.InvoiceString,
+					},
+				}
+			}
+		}
+		// No-op for a package-only send (validation* lists empty); ValidateTransferPackage
+		// runs the dedup/orphan checks on the package below.
+		if err := h.ValidateDuplicateLeaves(validateCtx, inputs.validationCpfp, inputs.validationDirect, inputs.validationDirectFromCpfp); err != nil {
+			return err
+		}
+
+		if inputs.isPackageOnlySend {
+			err = h.validatePackageOnlySendRequest(validateCtx, req, inputs, invoiceAmount, receiverIdentityPubKey, false)
+		} else {
+			err = h.validateGetPreimageRequest(
+				validateCtx,
+				req.GetPaymentHash(),
+				inputs.validationCpfp,
+				inputs.validationDirect,
+				inputs.validationDirectFromCpfp,
+				invoiceAmount,
+				receiverIdentityPubKey,
+				singleLeafDestination(receiverIdentityPubKey),
+				req.GetFeeSats(),
+				req.GetReason(),
+				false,
+			)
+		}
+		if err != nil {
+			return fmt.Errorf("unable to validate get preimage request: %w", err)
+		}
+
+		cpfpLeafRefundMap = make(map[string][]byte)
+		directLeafRefundMap = make(map[string][]byte)
+		directFromCpfpLeafRefundMap = make(map[string][]byte)
+		for _, cpfpTransaction := range inputs.validationCpfp {
+			cpfpLeafRefundMap[cpfpTransaction.GetLeafId()] = cpfpTransaction.GetRawTx()
+		}
+		for _, directTransaction := range inputs.validationDirect {
+			directLeafRefundMap[directTransaction.GetLeafId()] = directTransaction.GetRawTx()
+		}
+		for _, directFromCpfpTransaction := range inputs.validationDirectFromCpfp {
+			directFromCpfpLeafRefundMap[directFromCpfpTransaction.GetLeafId()] = directFromCpfpTransaction.GetRawTx()
+		}
+
+		ownerIdentityPubKey, err = keys.ParsePublicKey(inputs.ownerIdentityPublicKey)
+		if err != nil {
+			return fmt.Errorf("unable to parse owner identity public key: %w", err)
+		}
+
+		transferID, err = uuid.Parse(inputs.transferID)
+		if err != nil {
+			return fmt.Errorf("unable to parse transfer id: %w", err)
+		}
+
+		return nil
+	}()
+	endSpanWithError(validateSpan, validateErr)
+	observeLightningPhase(ctx, lightningFlowGetPreimageShare, lightningPhaseValidate, phaseStart, validateErr)
+	if validateErr != nil {
+		return nil, validateErr
+	}
+
+	transferHandler := NewTransferHandler(h.config)
+	var keyTweakMap map[string]validatedKeyTweak
+	if req.GetTransferRequest() != nil {
+		phaseStart = time.Now()
+		buildCtx, buildSpan := tracer.Start(ctx, "LightningHandler.GetPreimageShare.buildHTLCRefunds", spanOpt)
+		buildErr := func() error {
+			var err error
+			keyTweakMap, err = transferHandler.ValidateTransferPackage(buildCtx, transferID, req.GetTransferRequest().GetTransferPackage(), ownerIdentityPubKey, false, asParticipant(senderKeyTweakProofs))
+			if err != nil {
+				return fmt.Errorf("unable to validate transfer package: %w", err)
+			}
+
+			cpfpLeafRefundMap, directLeafRefundMap, directFromCpfpLeafRefundMap, err = h.buildHTLCRefundMaps(buildCtx, req)
+			if err != nil {
+				return fmt.Errorf("unable to build htlc refund maps: %w", err)
+			}
+			return nil
+		}()
+		endSpanWithError(buildSpan, buildErr)
+		observeLightningPhase(ctx, lightningFlowGetPreimageShare, lightningPhaseBuildHTLCRefunds, phaseStart, buildErr)
+		if buildErr != nil {
+			return nil, buildErr
+		}
+	}
+
+	phaseStart = time.Now()
+	createCtx, createSpan := tracer.Start(ctx, "LightningHandler.GetPreimageShare.createTransfer", spanOpt)
+	transfer, _, err := transferHandler.createTransfer(
+		createCtx,
+		transferID,
+		nil,
+		st.TransferTypePreimageSwap,
+		inputs.expiryTime.AsTime(),
+		ownerIdentityPubKey,
+		receiverIdentityPubKey,
+		cpfpLeafRefundMap,
+		directLeafRefundMap,
+		directFromCpfpLeafRefundMap,
+		keyTweakMap,
+		TransferRoleParticipant,
+		false,
+		"",
+		uuid.Nil,
+		nil,
+	)
+	endSpanWithError(createSpan, err)
+	observeLightningPhase(ctx, lightningFlowGetPreimageShare, lightningPhaseCreateTransfer, phaseStart, err)
+	if err != nil {
+		return nil, fmt.Errorf("unable to create transfer: %w", err)
+	}
+
+	if req.GetTransferRequest() != nil && req.GetReason() == pbspark.InitiatePreimageSwapRequest_REASON_SEND {
+		phaseStart = time.Now()
+		signCtx, signSpan := tracer.Start(ctx, "LightningHandler.GetPreimageShare.applySignatures", spanOpt)
+		err = transferHandler.UpdateTransferLeavesSignatures(signCtx, transfer, cpfpRefundSignatures, directRefundSignatures, directFromCpfpRefundSignatures)
+		endSpanWithError(signSpan, err)
+		observeLightningPhase(ctx, lightningFlowGetPreimageShare, lightningPhaseApplySignatures, phaseStart, err)
+		if err != nil {
+			return nil, fmt.Errorf("unable to update transfer leaves signatures: %w", err)
+		}
+	}
+
+	var status st.PreimageRequestStatus
+	if req.GetReason() == pbspark.InitiatePreimageSwapRequest_REASON_RECEIVE && preimageShare != nil {
+		status = st.PreimageRequestStatusPreimageShared
+	} else {
+		status = st.PreimageRequestStatusWaitingForPreimage
+	}
+	phaseStart = time.Now()
+	storeCtx, storeSpan := tracer.Start(ctx, "LightningHandler.GetPreimageShare.storeSignedTransactions", spanOpt)
+	_, err = h.storeUserSignedTransactions(
+		storeCtx,
+		req.GetPaymentHash(),
+		preimageShare,
+		inputs.validationCpfp,
+		transfer,
+		status,
+		receiverIdentityPubKey,
+		ownerIdentityPubKey,
+	)
+	endSpanWithError(storeSpan, err)
+	observeLightningPhase(ctx, lightningFlowGetPreimageShare, lightningPhaseStoreSignedTxs, phaseStart, err)
+	if err != nil {
+		return nil, fmt.Errorf("unable to store user signed transactions: %w", err)
+	}
+
+	if preimageShare != nil {
+		return preimageShare.PreimageShare, nil
+	}
+
+	return nil, nil
+}
+
+func (h *LightningHandler) loadRefund(fieldName string, req []*pbspark.UserSignedTxSigningJob) (map[string][]byte, error) {
+	if err := validateLightningRefundLeafIDs("transfer_request.transfer_package."+fieldName, req); err != nil {
+		return nil, err
+	}
+	refundMap := make(map[string][]byte)
+	for i, job := range req {
+		if job == nil {
+			return nil, fmt.Errorf("transfer_request.transfer_package.%s[%d] is required", fieldName, i)
+		}
+		refundMap[job.GetLeafId()] = job.GetRawTx()
+	}
+	return refundMap, nil
+}
+
+func validateLightningRefundLeafIDs(fieldName string, jobs []*pbspark.UserSignedTxSigningJob) error {
+	seenLeafIDs := make(map[string]struct{}, len(jobs))
+	for _, job := range jobs {
+		if job == nil {
+			continue
+		}
+		leafID, err := uuid.Parse(job.GetLeafId())
+		if err != nil {
+			continue
+		}
+		normalizedLeafID := leafID.String()
+		if _, exists := seenLeafIDs[normalizedLeafID]; exists {
+			return sparkerrors.InvalidArgumentDuplicateField(fmt.Errorf("duplicate leaf id in %s: %s", fieldName, normalizedLeafID))
+		}
+		seenLeafIDs[normalizedLeafID] = struct{}{}
+	}
+	return nil
+}
+
+func (h *LightningHandler) buildHTLCRefundMaps(ctx context.Context, req *pbspark.InitiatePreimageSwapRequest) (map[string][]byte, map[string][]byte, map[string][]byte, error) {
+	transferPackage := req.GetTransferRequest().GetTransferPackage()
+	if transferPackage == nil {
+		return nil, nil, nil, sparkerrors.InvalidArgumentMissingField(fmt.Errorf("transfer_request.transfer_package is required"))
+	}
+	cpfpLeafRefundMap, err := h.loadRefund("leaves_to_send", transferPackage.GetLeavesToSend())
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	directLeafRefundMap, err := h.loadRefund("direct_leaves_to_send", transferPackage.GetDirectLeavesToSend())
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	directFromCpfpLeafRefundMap, err := h.loadRefund("direct_from_cpfp_leaves_to_send", transferPackage.GetDirectFromCpfpLeavesToSend())
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	if req.GetReason() == pbspark.InitiatePreimageSwapRequest_REASON_RECEIVE {
+		// Receive refund txs are built by the SSP; the SO returns the transfer-package
+		// bytes rather than reconstructing them here. TODO: reconstruct and compare
+		// these the way the REASON_SEND path below does, applying
+		// ValidateRenewalTimelockFloor for parity with the claim path.
+		return cpfpLeafRefundMap, directLeafRefundMap, directFromCpfpLeafRefundMap, nil
+	}
+
+	var network btcnetwork.Network
+	transferRequest := req.GetTransferRequest()
+	ownerIdentityPubKey, err := keys.ParsePublicKey(transferRequest.GetOwnerIdentityPublicKey())
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to parse owner identity public key: %w", err)
+	}
+	receiverIdentityPubKey, err := keys.ParsePublicKey(transferRequest.GetReceiverIdentityPublicKey())
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to parse owner signing public key: %w", err)
+	}
+	enforceTimelockFloor := knobs.GetKnobsService(ctx).GetValue(knobs.KnobEnforceLightningHtlcTimelockFloor, 0) > 0
+	for _, leaf := range transferRequest.GetTransferPackage().GetLeavesToSend() {
+		db, err := ent.GetDbFromContext(ctx)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to get or create current tx for request: %w", err)
+		}
+		leafID, err := uuid.Parse(leaf.GetLeafId())
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to parse leaf id: %w", err)
+		}
+		treeNode, err := db.TreeNode.Get(ctx, leafID)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to get tree node: %w", err)
+		}
+
+		if network == btcnetwork.Unspecified {
+			tree, err := treeNode.QueryTree().Only(ctx)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("failed to get tree: %w", err)
+			}
+			network = tree.Network
+		}
+
+		nodeTx, err := common.TxFromRawTxBytes(treeNode.RawTx)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to get node tx: %w", err)
+		}
+		refundTx, err := common.TxFromRawTxBytes(treeNode.RawRefundTx)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to get refund tx: %w", err)
+		}
+		refundSequence := bitcointransaction.GetTimelockFromSequence(refundTx.TxIn[0].Sequence)
+		if refundSequence < bitcointransaction.HTLCSequenceOffset || refundSequence < bitcointransaction.DirectHTLCSequenceOffset {
+			return nil, nil, nil, fmt.Errorf("refund tx sequence is less than DirectHTLCSequenceOffset or HTLCSequenceOffset: %d", refundSequence)
+		}
+		// A floor-timelock leaf can initiate here (this path subtracts
+		// HTLCSequenceOffset, not TimeLockInterval), but the receiver's later
+		// claim of the HTLC refund is permanently rejected by ValidateSequence's
+		// unconditional renewal floor — the SSP pays the invoice and can never
+		// claim the leaf. Reject at initiate time instead, mirroring regular
+		// transfers.
+		if enforceTimelockFloor {
+			if err := bitcointransaction.ValidateRenewalTimelockFloor(refundSequence); err != nil {
+				return nil, nil, nil, sparkerrors.WrapErrorWithMessageAndMetadata(
+					err,
+					fmt.Sprintf("leaf %s must be renewed before it can be lightning-sent", leafID),
+					map[string]string{sparkerrors.ErrorMetadataLeafID: leafID.String()},
+				)
+			}
+		}
+		currentSequence := refundTx.TxIn[0].Sequence - bitcointransaction.HTLCSequenceOffset
+		directSequence := refundTx.TxIn[0].Sequence - bitcointransaction.DirectHTLCSequenceOffset
+
+		// Build cpfp htlc tx.
+		builtTx, err := bitcointransaction.CreateLightningHTLCTransaction(nodeTx, 0, network, currentSequence, req.GetPaymentHash(), receiverIdentityPubKey, ownerIdentityPubKey)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to create lightning htlc transaction: %w", err)
+		}
+		var serializedCpfpTx bytes.Buffer
+		err = builtTx.Serialize(&serializedCpfpTx)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to serialize tx: %w", err)
+		}
+		if !bytes.Equal(serializedCpfpTx.Bytes(), cpfpLeafRefundMap[leaf.GetLeafId()]) {
+			return nil, nil, nil, fmt.Errorf("cpfp leaf refund tx mismatch, expected: %x, got: %x", cpfpLeafRefundMap[leaf.GetLeafId()], serializedCpfpTx.Bytes())
+		}
+
+		// Build direct cpfphtlc tx.
+		builtTx, err = bitcointransaction.CreateDirectLightningHTLCTransaction(nodeTx, 0, network, directSequence, req.GetPaymentHash(), receiverIdentityPubKey, ownerIdentityPubKey)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to create lightning htlc transaction: %w", err)
+		}
+		var serializedDirectFromCpfpTx bytes.Buffer
+		err = builtTx.Serialize(&serializedDirectFromCpfpTx)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to serialize tx: %w", err)
+		}
+		if !bytes.Equal(serializedDirectFromCpfpTx.Bytes(), directFromCpfpLeafRefundMap[leaf.GetLeafId()]) {
+			return nil, nil, nil, fmt.Errorf("direct from cpfp leaf refund tx mismatch, expected: %x, got: %x", directFromCpfpLeafRefundMap[leaf.GetLeafId()], serializedDirectFromCpfpTx.Bytes())
+		}
+
+		// Build direct htlc tx.
+		if len(treeNode.DirectTx) > 0 {
+			directNodeTx, err := common.TxFromRawTxBytes(treeNode.DirectTx)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("failed to get direct node tx: %w", err)
+			}
+
+			builtTx, err = bitcointransaction.CreateDirectLightningHTLCTransaction(directNodeTx, 0, network, directSequence, req.GetPaymentHash(), receiverIdentityPubKey, ownerIdentityPubKey)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("failed to create lightning htlc transaction: %w", err)
+			}
+
+			var serializedDirectTx bytes.Buffer
+			err = builtTx.Serialize(&serializedDirectTx)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("failed to serialize tx: %w", err)
+			}
+			if !bytes.Equal(serializedDirectTx.Bytes(), directLeafRefundMap[leaf.GetLeafId()]) {
+				return nil, nil, nil, fmt.Errorf("direct leaf refund tx mismatch, expected: %x, got: %x", directLeafRefundMap[leaf.GetLeafId()], serializedDirectTx.Bytes())
+			}
+		}
+	}
+	return cpfpLeafRefundMap, directLeafRefundMap, directFromCpfpLeafRefundMap, nil
+}
+
+// InitiatePreimageSwapV3 initiates a preimage swap for the given payment hash,
+// driven through the 2PC consensus engine (initiatePreimageSwapV3Consensus).
+// V3 semantics: requireDirectTx=true, no expiry override (expiry is taken from
+// the transfer_request as-is).
+func (h *LightningHandler) InitiatePreimageSwapV3(ctx context.Context, req *pbspark.InitiatePreimageSwapRequest) (*pbspark.InitiatePreimageSwapResponse, error) {
+	if req == nil {
+		return nil, sparkerrors.InvalidArgumentMissingField(fmt.Errorf("request is required"))
+	}
+	return h.initiatePreimageSwapV3Consensus(ctx, req)
+}
+
+func buildPreimageSwapGossipMessage(ctx context.Context, preimage []byte, paymentHash []byte, transfer *ent.Transfer, includeKeyTweaks bool) (*pbgossip.GossipMessagePreimageSwap, error) {
+	gossipMsg := &pbgossip.GossipMessagePreimageSwap{
+		Preimage:                  preimage,
+		PaymentHash:               paymentHash,
+		PreimageRequestTransferId: transfer.ID.String(),
+	}
+
+	if includeKeyTweaks {
+		transferLeaves, err := transfer.QueryTransferLeaves().All(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("unable to get transfer leaves for settlement gossip: %w", err)
+		}
+		keyTweakProofMap := make(map[string]*pbspark.SecretProof)
+		for _, leaf := range transferLeaves {
+			keyTweakProto := &pbspark.SendLeafKeyTweak{}
+			if err := proto.Unmarshal(leaf.KeyTweak, keyTweakProto); err != nil {
+				return nil, fmt.Errorf("unable to unmarshal key tweak: %w", err)
+			}
+			keyTweakProofMap[keyTweakProto.GetLeafId()] = &pbspark.SecretProof{
+				Proofs: keyTweakProto.GetSecretShareTweak().GetProofs(),
+			}
+		}
+		gossipMsg.TransferId = transfer.ID.String()
+		gossipMsg.SenderKeyTweakProofs = keyTweakProofMap
+	}
+
+	return gossipMsg, nil
+}
+
+// UpdatePreimageRequest updates the preimage request.
+func (h *LightningHandler) UpdatePreimageRequest(ctx context.Context, req *pbinternal.UpdatePreimageRequestRequest) error {
+	if req == nil {
+		return sparkerrors.InvalidArgumentMissingField(fmt.Errorf("request is required"))
+	}
+	if len(req.GetPreimage()) != sha256.Size {
+		return sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("preimage must be %d bytes", sha256.Size))
+	}
+	logger := logging.GetLoggerFromContext(ctx)
+	tx, err := ent.GetDbFromContext(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get or create current tx for request: %w", err)
+	}
+	reqIdentityPubKey, err := keys.ParsePublicKey(req.GetIdentityPublicKey())
+	if err != nil {
+		return fmt.Errorf("invalid identity public key: %w", err)
+	}
+
+	paymentHash := sha256.Sum256(req.GetPreimage())
+	preimageRequest, err := tx.PreimageRequest.Query().Where(
+		preimagerequest.PaymentHashEQ(paymentHash[:]),
+		preimagerequest.ReceiverIdentityPubkeyEQ(reqIdentityPubKey),
+		preimagerequest.StatusEQ(st.PreimageRequestStatusWaitingForPreimage),
+	).First(ctx)
+	if err != nil {
+		logger.With(zap.Error(err)).Sugar().Errorf(
+			"UpdatePreimageRequest: unable to get preimage request for receiver %x and payment hash %x",
+			req.GetIdentityPublicKey(),
+			paymentHash[:],
+		)
+		return fmt.Errorf("updatePreimageRequest: unable to get preimage request: %w", err)
+	}
+
+	err = preimageRequest.Update().SetStatus(st.PreimageRequestStatusPreimageShared).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("unable to update preimage request status: %w", err)
+	}
+	return nil
+}
+
+func (h *LightningHandler) QueryHTLC(ctx context.Context, req *pbspark.QueryHtlcRequest) (*pbspark.QueryHtlcResponse, error) {
+	if req == nil {
+		return nil, sparkerrors.InvalidArgumentMissingField(fmt.Errorf("request is required"))
+	}
+
+	if len(req.GetIdentityPublicKey()) == 0 {
+		return nil, sparkerrors.InvalidArgumentMissingField(fmt.Errorf("identity public key is required"))
+	}
+
+	if req.GetLimit() <= 0 {
+		return nil, sparkerrors.InvalidArgumentOutOfRange(fmt.Errorf("expect limit to be greater than 0"))
+	}
+
+	if req.GetOffset() < 0 {
+		return nil, sparkerrors.InvalidArgumentOutOfRange(fmt.Errorf("expect non-negative offset"))
+	}
+
+	if len(req.GetTransferIds()) > maxQueryHTLCFilterValues {
+		return nil, fmt.Errorf("too many transfer ids in filter: got %d, max %d", len(req.GetTransferIds()), maxQueryHTLCFilterValues)
+	}
+
+	if len(req.GetPaymentHashes()) > maxQueryHTLCFilterValues {
+		return nil, fmt.Errorf("too many payment hashes in filter: got %d, max %d", len(req.GetPaymentHashes()), maxQueryHTLCFilterValues)
+	}
+	for i, paymentHash := range req.GetPaymentHashes() {
+		if len(paymentHash) != sha256.Size {
+			return nil, fmt.Errorf("invalid payment hash length at index %d: %d bytes, expected %d bytes", i, len(paymentHash), sha256.Size)
+		}
+	}
+
+	tx, err := ent.GetDbFromContext(ctx)
+	if err != nil {
+		return nil, sparkerrors.InternalDatabaseReadError(fmt.Errorf("failed to get or create current tx for request: %w", err))
+	}
+
+	reqIdentityPubKey, err := keys.ParsePublicKey(req.GetIdentityPublicKey())
+	if err != nil {
+		return nil, sparkerrors.InvalidArgumentMalformedKey(fmt.Errorf("invalid identity public key: %w", err))
+	}
+	if err := authz.EnforceSessionIdentityPublicKeyMatches(ctx, h.config, reqIdentityPubKey); err != nil {
+		return nil, err
+	}
+
+	var conditions []predicate.PreimageRequest
+
+	if len(req.GetTransferIds()) > 0 {
+		transferUUIDs := make([]uuid.UUID, len(req.GetTransferIds()))
+		for i, transferID := range req.GetTransferIds() {
+			transferUUID, err := uuid.Parse(transferID)
+			if err != nil {
+				return nil, sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("unable to parse transfer id as a uuid %s: %w", transferID, err))
+			}
+			transferUUIDs[i] = transferUUID
+		}
+		conditions = append(conditions, preimagerequest.HasTransfersWith(enttransfer.IDIn(transferUUIDs...)))
+	}
+
+	// Only add payment hash filter if payment hashes are provided
+	if len(req.GetPaymentHashes()) > 0 {
+		conditions = append(conditions, preimagerequest.PaymentHashIn(req.GetPaymentHashes()...))
+	}
+
+	// Only add status filter if status is provided
+	if req.Status != nil {
+		var preimageRequestStatus st.PreimageRequestStatus
+		err := preimageRequestStatus.UnmarshalProto(req.GetStatus())
+		if err != nil {
+			return nil, sparkerrors.InvalidArgumentMalformedField(fmt.Errorf("failed to unmarshal status: %w", err))
+		}
+		conditions = append(conditions, preimagerequest.StatusEQ(preimageRequestStatus))
+	}
+
+	// Default to receiver role if not provided
+	switch req.GetMatchRole() {
+	case pbspark.PreimageRequestRole_PREIMAGE_REQUEST_ROLE_SENDER:
+		conditions = append(conditions, preimagerequest.SenderIdentityPubkeyEQ(reqIdentityPubKey))
+	case pbspark.PreimageRequestRole_PREIMAGE_REQUEST_ROLE_RECEIVER_AND_SENDER:
+		conditions = append(conditions, preimagerequest.Or(
+			preimagerequest.SenderIdentityPubkeyEQ(reqIdentityPubKey),
+			preimagerequest.ReceiverIdentityPubkeyEQ(reqIdentityPubKey),
+		))
+	default:
+		conditions = append(conditions, preimagerequest.ReceiverIdentityPubkeyEQ(reqIdentityPubKey))
+	}
+
+	// Add pagination
+	limit := min(int(req.GetLimit()), 100)
+	offset := max(int(req.GetOffset()), 0)
+
+	preimageRequestsWithTransfers, err := tx.PreimageRequest.Query().Where(
+		preimagerequest.And(
+			conditions...,
+		),
+	).WithTransfers(func(q *ent.TransferQuery) {
+		q.WithTransferSenders().WithTransferReceivers()
+	}).Limit(limit).Offset(offset).All(ctx)
+	if err != nil {
+		return nil, sparkerrors.InternalDatabaseReadError(fmt.Errorf("failed to query preimage requests: %w", err))
+	}
+
+	// Convert to protobuf response
+	preimageRequests := make([]*pbspark.PreimageRequestWithTransfer, len(preimageRequestsWithTransfers))
+	for i, current := range preimageRequestsWithTransfers {
+		transfer := current.Edges.Transfers
+		var transferProto *pbspark.Transfer
+		if transfer != nil {
+			transferProto, err = transfer.MarshalProto(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("failed to marshal transfer: %w", err)
+			}
+		}
+
+		status, err := current.Status.MarshalProto()
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal status: %w", err)
+		}
+
+		preimageRequests[i] = &pbspark.PreimageRequestWithTransfer{
+			PaymentHash:            current.PaymentHash,
+			ReceiverIdentityPubkey: current.ReceiverIdentityPubkey.Serialize(),
+			SenderIdentityPubkey:   current.SenderIdentityPubkey.Serialize(),
+			Status:                 status,
+			CreatedTime:            timestamppb.New(current.CreateTime),
+			Transfer:               transferProto,
+			Preimage:               current.Preimage,
+		}
+	}
+
+	nextOffset := -1
+	if len(preimageRequestsWithTransfers) == limit {
+		nextOffset = offset + limit
+	}
+
+	return &pbspark.QueryHtlcResponse{
+		PreimageRequests: preimageRequests,
+		Offset:           int64(nextOffset),
+	}, nil
+}
+
+func (h *LightningHandler) ValidatePreimage(ctx context.Context, req *pbspark.ProvidePreimageRequest) (*ent.PreimageRequest, *ent.Transfer, error) {
+	if req == nil {
+		return nil, nil, sparkerrors.InvalidArgumentMissingField(fmt.Errorf("request is required"))
+	}
+
+	logger := logging.GetLoggerFromContext(ctx)
+
+	if len(req.GetPaymentHash()) != 32 {
+		return nil, nil, sparkerrors.InvalidArgumentMalformedField(
+			fmt.Errorf("invalid payment hash length: %d bytes, expected 32 bytes", len(req.GetPaymentHash())),
+		)
+	}
+	if len(req.GetPreimage()) != 32 {
+		return nil, nil, sparkerrors.InvalidArgumentMalformedField(
+			fmt.Errorf("invalid preimage length: %d bytes, expected 32 bytes", len(req.GetPreimage())),
+		)
+	}
+	if len(req.GetIdentityPublicKey()) != 33 {
+		return nil, nil, sparkerrors.InvalidArgumentMalformedKey(
+			fmt.Errorf("invalid identity public key length: %d bytes, expected 33 bytes", len(req.GetIdentityPublicKey())),
+		)
+	}
+
+	tx, err := ent.GetDbFromContext(ctx)
+	if err != nil {
+		return nil, nil, sparkerrors.InternalDatabaseReadError(
+			fmt.Errorf("failed to get or create current tx for request: %w", err),
+		)
+	}
+	reqIdentityPubKey, err := keys.ParsePublicKey(req.GetIdentityPublicKey())
+	if err != nil {
+		return nil, nil, sparkerrors.InvalidArgumentMalformedKey(fmt.Errorf("invalid identity public key: %w", err))
+	}
+	calculatedPaymentHash := sha256.Sum256(req.GetPreimage())
+	if !bytes.Equal(calculatedPaymentHash[:], req.GetPaymentHash()) {
+		return nil, nil, sparkerrors.FailedPreconditionHashMismatch(fmt.Errorf("invalid preimage"))
+	}
+
+	preimageRequest, err := tx.PreimageRequest.Query().Where(
+		preimagerequest.PaymentHashEQ(req.GetPaymentHash()),
+		preimagerequest.ReceiverIdentityPubkeyEQ(reqIdentityPubKey),
+		preimagerequest.StatusIn(st.PreimageRequestStatusWaitingForPreimage, st.PreimageRequestStatusPreimageShared),
+	).First(ctx)
+	if err != nil {
+		logger.With(zap.Error(err)).Sugar().Errorf(
+			"ProvidePreimage: unable to get preimage request for public key %x and payment hash %x",
+			req.GetIdentityPublicKey(),
+			req.GetPaymentHash(),
+		)
+		if ent.IsNotFound(err) {
+			return nil, nil, sparkerrors.NotFoundMissingEntity(
+				fmt.Errorf("ProvidePreimage: preimage request not found for public key %x and payment hash %x", req.GetIdentityPublicKey(), req.GetPaymentHash()),
+			)
+		}
+		return nil, nil, sparkerrors.InternalDatabaseReadError(
+			fmt.Errorf("ProvidePreimage: unable to get preimage request: %w", err),
+		)
+	}
+
+	transfer, err := preimageRequest.QueryTransfers().
+		WithTransferSenders().
+		WithTransferReceivers().
+		Only(ctx)
+	if err != nil {
+		return nil, nil, sparkerrors.InternalDatabaseMissingEdge(fmt.Errorf("unable to get transfer: %w", err))
+	}
+	logging.AddRequestFieldsOnce(ctx, zap.Stringer("network", transfer.Network))
+
+	if transfer.ExpiryTime.Unix() != 0 && transfer.ExpiryTime.Before(time.Now()) {
+		return nil, nil, sparkerrors.FailedPreconditionExpired(fmt.Errorf("transfer %s has expired", transfer.ID))
+	}
+
+	return preimageRequest, transfer, nil
+}
+
+func (h *LightningHandler) StorePreimage(ctx context.Context, preimageRequest *ent.PreimageRequest, preimage []byte) error {
+	if preimageRequest.Status != st.PreimageRequestStatusWaitingForPreimage {
+		return nil
+	}
+
+	tx, err := ent.GetDbFromContext(ctx)
+	if err != nil {
+		return sparkerrors.InternalDatabaseReadError(
+			fmt.Errorf("failed to get database context: %w", err),
+		)
+	}
+
+	// Conditional update: the WHERE clause ensures this write fails if a
+	// concurrent ReturnStuckTransfers / cancel has already moved the row to
+	// RETURNED between ValidatePreimage's read and this write. Without the
+	// status predicate, Ent would issue `UPDATE ... WHERE id=$1` and silently
+	// overwrite RETURNED → PREIMAGE_SHARED, leaking the preimage for a
+	// cancelled transfer.
+	n, err := tx.PreimageRequest.Update().Where(
+		preimagerequest.IDEQ(preimageRequest.ID),
+		preimagerequest.StatusEQ(st.PreimageRequestStatusWaitingForPreimage),
+	).SetStatus(st.PreimageRequestStatusPreimageShared).
+		SetPreimage(preimage).
+		Save(ctx)
+	if err != nil {
+		return fmt.Errorf("unable to update preimage request status: %w", err)
+	}
+	if n == 0 {
+		current, err := tx.PreimageRequest.Get(ctx, preimageRequest.ID)
+		if err != nil {
+			return fmt.Errorf("unable to reload preimage request: %w", err)
+		}
+		if current.Status == st.PreimageRequestStatusPreimageShared {
+			return nil
+		}
+		return sparkerrors.FailedPreconditionInvalidState(
+			fmt.Errorf("preimage request %s no longer in WAITING_FOR_PREIMAGE status", preimageRequest.ID),
+		)
+	}
+
+	return nil
+}
+
+func (h *LightningHandler) QueryPreimage(ctx context.Context, req *pbspark.QueryPreimageRequest) (*pbspark.QueryPreimageResponse, error) {
+	if req == nil {
+		return nil, sparkerrors.InvalidArgumentMissingField(fmt.Errorf("request is required"))
+	}
+
+	session, err := authn.GetSessionFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	identityPubKey := session.IdentityPublicKey()
+
+	receiverIdentityPubKey, err := keys.ParsePublicKey(req.GetReceiverIdentityPubkey())
+	if err != nil {
+		return nil, sparkerrors.InvalidArgumentMalformedField(
+			fmt.Errorf("invalid receiver identity public key: %w", err),
+		)
+	}
+
+	tx, err := ent.GetDbFromContext(ctx)
+	if err != nil {
+		return nil, sparkerrors.InternalDatabaseReadError(
+			fmt.Errorf("failed to get database context: %w", err),
+		)
+	}
+
+	preimageRequest, err := tx.PreimageRequest.Query().
+		Where(
+			preimagerequest.PaymentHashEQ(req.GetPaymentHash()),
+			preimagerequest.ReceiverIdentityPubkeyEQ(receiverIdentityPubKey),
+			preimagerequest.StatusNEQ(st.PreimageRequestStatusReturned),
+		).
+		Order(ent.Desc(preimagerequest.FieldCreateTime)).
+		WithTransfers().
+		First(ctx)
+	if err != nil {
+		if ent.IsNotFound(err) {
+			return nil, sparkerrors.NotFoundMissingEntity(
+				fmt.Errorf("preimage request not found for payment hash %x and receiver %x",
+					req.GetPaymentHash(), receiverIdentityPubKey.Serialize()),
+			)
+		}
+		return nil, sparkerrors.InternalDatabaseReadError(
+			fmt.Errorf("failed to query preimage request: %w", err),
+		)
+	}
+
+	transfer := preimageRequest.Edges.Transfers
+	if transfer == nil {
+		return nil, sparkerrors.InternalDataInconsistency(
+			fmt.Errorf("no transfer found for preimage request with payment hash %x", req.GetPaymentHash()),
+		)
+	}
+
+	if !transfer.SenderIdentityPubkey.Equals(identityPubKey) {
+		return nil, sparkerrors.InvalidArgumentPublicKeyMismatch(
+			fmt.Errorf("authenticated identity %x does not match transfer sender %x",
+				identityPubKey.Serialize(), transfer.SenderIdentityPubkey.Serialize()),
+		)
+	}
+
+	response := &pbspark.QueryPreimageResponse{}
+	if len(preimageRequest.Preimage) > 0 {
+		response.Preimage = preimageRequest.Preimage
+	}
+
+	return response, nil
+}
+
+// ProvidePreimage settles a HODL preimage swap through the 2PC consensus
+// engine: every SO runs Prepare (ValidatePreimage + validateKeyTweakProofs +
+// StorePreimage), then Commit (CommitSenderKeyTweaks). The coordinator-side
+// commit runs in BuildCommitPayload so the coordinator's state advances
+// deterministically rather than depending on the gossip-loopback firing.
+func (h *LightningHandler) ProvidePreimage(ctx context.Context, req *pbspark.ProvidePreimageRequest) (resp *pbspark.ProvidePreimageResponse, retErr error) {
+	if req == nil {
+		return nil, sparkerrors.InvalidArgumentMissingField(fmt.Errorf("request is required"))
+	}
+	spanOpt := lightningPaymentHashSpanOption(req.GetPaymentHash())
+	flowStart := time.Now()
+	ctx, span := tracer.Start(ctx, "LightningHandler.ProvidePreimage.consensus", spanOpt)
+	defer func() {
+		endSpanWithError(span, retErr)
+		observeLightningFlow(ctx, lightningFlowProvidePreimage, lightningFlowPathUnknown, flowStart, retErr)
+	}()
+
+	phaseStart := time.Now()
+	validateCtx, validateSpan := tracer.Start(ctx, "LightningHandler.ProvidePreimage.consensus.validate", spanOpt)
+	identityPubKey, err := keys.ParsePublicKey(req.GetIdentityPublicKey())
+	if err != nil {
+		endSpanWithError(validateSpan, err)
+		observeLightningPhase(ctx, lightningFlowProvidePreimage, lightningPhaseValidate, phaseStart, err)
+		return nil, sparkerrors.InvalidArgumentMalformedKey(fmt.Errorf("invalid identity public key: %w", err))
+	}
+	if err := authz.EnforceSessionIdentityPublicKeyMatches(validateCtx, h.config, identityPubKey); err != nil {
+		endSpanWithError(validateSpan, err)
+		observeLightningPhase(ctx, lightningFlowProvidePreimage, lightningPhaseValidate, phaseStart, err)
+		return nil, err
+	}
+	// Kill-switch enforcement is required on every state-mutating user-facing
+	// handler per so/authz/killswitch.go's contract — without it, a
+	// kill-switched wallet could settle a HODL preimage swap.
+	if err := authz.EnforceWalletNotKillSwitched(validateCtx, identityPubKey); err != nil {
+		endSpanWithError(validateSpan, err)
+		observeLightningPhase(ctx, lightningFlowProvidePreimage, lightningPhaseValidate, phaseStart, err)
+		return nil, err
+	}
+	preimageRequest, transfer, err := h.ValidatePreimage(validateCtx, req)
+	endSpanWithError(validateSpan, err)
+	observeLightningPhase(ctx, lightningFlowProvidePreimage, lightningPhaseValidate, phaseStart, err)
+	if err != nil {
+		return nil, fmt.Errorf("unable to provide preimage: %w", err)
+	}
+
+	// Route by transfer status, enumerating every state we know how to handle
+	// and failing closed on everything else.
+	switch transfer.Status {
+	case st.TransferStatusSenderKeyTweakPending, st.TransferStatusSenderInitiatedCoordinator:
+		// Pre-commit and committable through this coordinator: fall through to
+		// the 2PC engine below, which stores the preimage and commits the
+		// sender key tweaks atomically across all SOs.
+
+	case st.TransferStatusApplyingSenderKeyTweak,
+		st.TransferStatusSenderKeyTweaked,
+		st.TransferStatusReceiverKeyTweaked,
+		st.TransferStatusReceiverKeyTweakLocked,
+		st.TransferStatusReceiverKeyTweakApplied,
+		st.TransferStatusReceiverRefundSigned,
+		st.TransferStatusCompleted:
+		// Commit already settled (or, for ApplyingSenderKeyTweak, settlement is
+		// in flight): there are no sender key tweaks left for the engine to
+		// commit and its bookkeeping overhead would be pure cost for a no-op
+		// flow. StorePreimage covers retries where the coordinator's
+		// preimage_request row was never persisted on the first attempt (e.g.,
+		// the engine's Prepare-on-self never completed); it is an idempotent
+		// CAS so a retry against an already-shared row is a no-op. The engine
+		// path below reaches StorePreimage via its Prepare-on-self fanout.
+		return h.storePreimageShortCircuit(ctx, transfer, preimageRequest, req, spanOpt)
+
+	default:
+		// Fail closed. SenderInitiated is a pre-commit state where the staging
+		// InitiatePreimageSwap never landed key tweaks on this SO, so there is
+		// nothing for the consensus path to commit; Expired/Returned mean the
+		// swap was abandoned. Storing the preimage for any of these durably
+		// leaks the secret (readable by the sender via QueryPreimage) while
+		// the receiver is left with an unclaimable transfer. A new lifecycle
+		// status also lands here — a recoverable FailedPrecondition — rather
+		// than silently falling into StorePreimage and leaking.
+		err := sparkerrors.FailedPreconditionInvalidState(fmt.Errorf(
+			"provide preimage: transfer %s is at status %s; refusing to persist the preimage for a non-committable transfer",
+			transfer.ID, transfer.Status))
+		observeLightningPhase(ctx, lightningFlowProvidePreimage, lightningPhaseStorePreimage, time.Now(), err)
+		return nil, err
+	}
+
+	transferLeaves, err := transfer.QueryTransferLeaves().All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("unable to get transfer leaves: %w", err)
+	}
+
+	flow, err := buildProvidePreimageCoordinatorFlow(h.config, req, transfer, transferLeaves)
+	if err != nil {
+		return nil, fmt.Errorf("unable to build coordinator flow: %w", err)
+	}
+
+	phaseStart = time.Now()
+	consensusCtx, consensusSpan := tracer.Start(ctx, "LightningHandler.ProvidePreimage.consensus.execute", spanOpt)
+	engine, err := consensus.GetEngine(consensusCtx)
+	if err != nil {
+		endSpanWithError(consensusSpan, err)
+		observeLightningPhase(ctx, lightningFlowProvidePreimage, lightningPhaseConsensusExecute, phaseStart, err)
+		return nil, err
+	}
+	selection := helper.OperatorSelection{Option: helper.OperatorSelectionOptionAll}
+	_, err = engine.Execute(consensusCtx,
+		pbgossip.ConsensusOperationType_CONSENSUS_OPERATION_TYPE_PROVIDE_PREIMAGE,
+		&selection, flow)
+	endSpanWithError(consensusSpan, err)
+	observeLightningPhase(ctx, lightningFlowProvidePreimage, lightningPhaseConsensusExecute, phaseStart, err)
+	if err != nil {
+		return nil, fmt.Errorf("consensus provide preimage failed: %w", err)
+	}
+
+	partner.SaveTransferPartner(ctx, transfer.ID, st.TransferPartnerTypeLightningReceive)
+
+	if flow.response == nil {
+		// Engine returned success but BuildCommitPayload never populated the
+		// response — should not happen in practice, but defend against it
+		// rather than dereference a nil response.
+		return nil, fmt.Errorf("provide preimage consensus completed without building a response for transfer %s", transfer.ID)
+	}
+	return flow.response, nil
+}
+
+// storePreimageShortCircuit persists the preimage for a transfer whose sender
+// key tweaks are already settled (or settling), bypassing the consensus
+// engine. Only reachable from ProvidePreimage's post-commit status routing.
+func (h *LightningHandler) storePreimageShortCircuit(ctx context.Context, transfer *ent.Transfer, preimageRequest *ent.PreimageRequest, req *pbspark.ProvidePreimageRequest, spanOpt trace.SpanStartOption) (*pbspark.ProvidePreimageResponse, error) {
+	phaseStart := time.Now()
+	storeCtx, storeSpan := tracer.Start(ctx, "LightningHandler.ProvidePreimage.consensus.storePreimage", spanOpt)
+	err := h.StorePreimage(storeCtx, preimageRequest, req.GetPreimage())
+	endSpanWithError(storeSpan, err)
+	observeLightningPhase(ctx, lightningFlowProvidePreimage, lightningPhaseStorePreimage, phaseStart, err)
+	if err != nil {
+		return nil, fmt.Errorf("unable to store preimage: %w", err)
+	}
+	transferProto, err := transfer.MarshalProto(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("unable to marshal transfer: %w", err)
+	}
+	return &pbspark.ProvidePreimageResponse{Transfer: transferProto}, nil
+}

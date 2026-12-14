@@ -1,0 +1,31 @@
+[package]
+name = "spark-frost-uniffi"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wasm-bindgen = { version = "0.2.95", features = ["serde", "serde_json"] }
+serde = { workspace = true }
+gloo-utils = "0.2.0"
+spark-frost = { path = "../spark-frost" }
+frost-secp256k1-tr = { workspace = true }
+hex = { workspace = true }
+uuid = { workspace = true }
+ecies = { workspace = true }
+uniffi = "0.28.3"
+bitcoin = { version = "0.32.5", features = ["rand"] }
+serde-wasm-bindgen = "0.6.5"
+
+[build-dependencies]
+uniffi = { version = "0.28.3", features = [ "build" ] }
+
+[features]
+default = ["uniffi/cli"]
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+name = "spark_frost"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"

@@ -1,0 +1,38 @@
+{
+  "name": "@buildonspark/lrc20-l1-announcer",
+  "version": "0.0.76",
+  "private": true,
+  "description": "Low-level tool for announcing token public keys directly on Bitcoin L1 using OP_RETURN transactions",
+  "type": "module",
+  "bin": {
+    "announce-token": "announce-token.ts"
+  },
+  "scripts": {
+    "announce-token": "tsx announce-token.ts",
+    "build": "tsc",
+    "types": "tsc",
+    "format:fix": "prettier . --write",
+    "format": "prettier . --check",
+    "lint:fix": "eslint --fix .",
+    "lint": "eslint ."
+  },
+  "author": "",
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "@lightsparkdev/eslint-config": "^0.0.1",
+    "@types/node": "^22.13.2",
+    "eslint": "^9.25.0",
+    "prettier": "^3.7.4",
+    "typescript": "^5.7.3"
+  },
+  "dependencies": {
+    "@bitcoinerlab/secp256k1": "^1.1.1",
+    "bitcoinjs-lib": "^6.1.5",
+    "ecpair": "^2.1.0",
+    "node-fetch": "^3.3.2",
+    "tsx": "^4.19.3"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

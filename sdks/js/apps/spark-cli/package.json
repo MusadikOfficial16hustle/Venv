@@ -1,0 +1,61 @@
+{
+  "name": "@buildonspark/cli",
+  "version": "0.0.134",
+  "description": "Spark CLI",
+  "type": "module",
+  "bin": {
+    "spark-cli": "./dist/cli.mjs"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsdown",
+    "prepack": "yarn build",
+    "cli": "cross-env NODE_ENV=production NETWORK=regtest tsx src/cli.ts",
+    "cli:local": "cross-env NODE_ENV=development NETWORK=local ../../scripts/with-local-routing.sh tsx src/cli.ts",
+    "cli:mainnet": "cross-env NODE_ENV=production NETWORK=mainnet tsx src/cli.ts",
+    "cli:dev": "cross-env NODE_ENV=development NETWORK=regtest CONFIG_FILE=../../private/config/dev-regtest-config.json tsx src/cli.ts",
+    "cli:dev:mainnet": "cross-env NODE_ENV=development NETWORK=mainnet CONFIG_FILE=../../private/config/dev-mainnet-config.json tsx src/cli.ts",
+    "cli:loadtest": "cross-env NODE_ENV=development NETWORK=regtest CONFIG_FILE=../../private/config/loadtest-regtest-config.json tsx src/cli.ts",
+    "cli:devcli": "cross-env NODE_ENV=development NETWORK=regtest CONFIG_FILE=../../private/config/devcli-regtest-config.json tsx src/cli.ts",
+    "clean": "rm -rf dist",
+    "format:fix": "prettier . --write",
+    "format": "prettier . --check",
+    "lint:fix": "eslint --fix .",
+    "lint": "eslint .",
+    "package:checks": "yarn publint && yarn test:package",
+    "test:package": "node --test test/package.test.mjs",
+    "types": "tsc --noEmit"
+  },
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@buildonspark/issuer-sdk": "0.1.45",
+    "@buildonspark/spark-sdk": "0.9.0",
+    "@lightsparkdev/core": "^1.5.0",
+    "@noble/curves": "^1.9.7",
+    "@noble/hashes": "^1.7.0",
+    "@scure/base": "^1.2.4",
+    "@scure/btc-signer": "^1.5.0",
+    "yargs": "npm:yargs@^17.7.3"
+  },
+  "devDependencies": {
+    "@lightsparkdev/eslint-config": "^0.0.1",
+    "@types/node": "^22.13.2",
+    "cross-env": "^7.0.3",
+    "eslint": "^9.25.0",
+    "prettier": "^3.7.4",
+    "publint": "^0.3.9",
+    "tsdown": "^0.20.3",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

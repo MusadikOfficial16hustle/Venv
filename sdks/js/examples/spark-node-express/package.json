@@ -1,0 +1,42 @@
+{
+  "name": "spark-node-express",
+  "version": "0.0.143",
+  "main": "dist/index.js",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "tsc",
+    "format:fix": "prettier . --write",
+    "format": "prettier . --check",
+    "lint:fix": "eslint --fix src",
+    "lint": "eslint src",
+    "start": "cross-env NODE_ENV=production NODE_OPTIONS=\"--loader ts-node/esm\" nodemon src/index.ts",
+    "start:dev": "cross-env NODE_ENV=development CONFIG_FILE=../../dev-regtest-config.json NODE_OPTIONS=\"--loader ts-node/esm\" nodemon src/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [],
+  "author": "",
+  "description": "basic express server consuming the @buildonspark/spark-sdk and @buildonspark/issuer-sdk",
+  "dependencies": {
+    "@buildonspark/issuer-sdk": "0.1.45",
+    "@buildonspark/spark-sdk": "0.9.0",
+    "@lightsparkdev/core": "^1.5.0",
+    "@noble/curves": "^1.9.7",
+    "express": "^4.21.2"
+  },
+  "devDependencies": {
+    "@lightsparkdev/eslint-config": "^0.0.1",
+    "@types/express": "^5.0.3",
+    "@types/node": "^22.13.2",
+    "cross-env": "^7.0.3",
+    "eslint": "^9.25.0",
+    "nodemon": "^3.1.11",
+    "prettier": "^3.7.4",
+    "ts-node": "^10.9.2",
+    "tslib": "^2.8.1",
+    "typescript": "^5.7.3"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

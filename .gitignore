@@ -1,0 +1,80 @@
+# Node
+node_modules/
+
+# Go
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Keep generated .so files in SDK for use in native modules 
+!sdks/js/packages/spark-sdk/**/*.so
+
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool, specifically when used with LiteIDE
+*.out
+
+# Dependency directories (remove the comment below to include it)
+# vendor/
+
+# Go workspace file
+go.work
+go.work.sum
+
+# env file
+.env
+
+# MacOS
+.DS_Store
+
+# Data directory
+_data/
+
+# VSCode
+.vscode/*
+
+.idea/
+
+# Dev files
+*.dev.*
+*.dev
+
+*.code-workspace
+
+# Claude Code settings
+.claude/CLAUDE.local.md
+.claude/settings.local.json
+.claude/worktrees/
+.claude/scheduled_tasks.lock
+
+# Claude Code thoughts/plans
+/thoughts/
+
+# Tilt
+tilt/tilt_config.json
+
+# Trunk
+.trunk/
+
+# MCP
+.mcp.json
+
+# Git worktrees
+.worktrees/
+
+# Lefthook local overrides
+lefthook-local.yml
+
+# Playwright
+/output/playwright/
+/output/playwright-report/
+
+signer/spark-token-primitives-uniffi/spark-token-primitives-python/spark_token_primitives_python.egg-info/
+signer/spark-token-primitives-uniffi/spark-token-primitives-python/src/spark_token_primitives/__pycache__/
+# macOS installer packages (e.g. AWSCLIV2.pkg downloaded for local setup)
+*.pkg
