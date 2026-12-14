@@ -1,5 +1,18 @@
 # spark-nextjs-app
 
+## 0.1.98
+
+### Patch Changes
+
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+  - @buildonspark/spark-sdk@0.10.0
+
 ## 0.1.97
 
 ### Patch Changes

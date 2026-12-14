@@ -1,5 +1,19 @@
 # @buildonspark/bare
 
+## 0.0.78
+
+### Patch Changes
+
+- 637f781: - Reject Bare RPCs immediately when the underlying request closes before response headers, avoiding a 15-second transport delay that could keep backgrounded Bare runtimes alive.
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+  - @buildonspark/spark-sdk@0.10.0
+
 ## 0.0.77
 
 ### Patch Changes

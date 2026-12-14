@@ -1,5 +1,18 @@
 # spark-browser-extension
 
+## 0.0.73
+
+### Patch Changes
+
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+  - @buildonspark/spark-sdk@0.10.0
+
 ## 0.0.72
 
 ### Patch Changes

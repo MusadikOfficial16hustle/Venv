@@ -1,5 +1,19 @@
 # @buildonspark/nodejs-scripts
 
+## 0.0.152
+
+### Patch Changes
+
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+  - @buildonspark/spark-sdk@0.10.0
+  - @buildonspark/issuer-sdk@0.1.46
+
 ## 0.0.151
 
 ### Patch Changes

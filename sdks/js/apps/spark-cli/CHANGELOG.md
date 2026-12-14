@@ -1,5 +1,19 @@
 # @buildonspark/spark-cli
 
+## 0.0.135
+
+### Patch Changes
+
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+  - @buildonspark/spark-sdk@0.10.0
+  - @buildonspark/issuer-sdk@0.1.46
+
 ## 0.0.134
 
 ### Patch Changes

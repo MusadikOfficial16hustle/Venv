@@ -1,5 +1,19 @@
 # spark-react-native-app
 
+## 0.0.84
+
+### Patch Changes
+
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+  - @buildonspark/spark-sdk@0.10.0
+  - @buildonspark/issuer-sdk@0.1.46
+
 ## 0.0.83
 
 ### Patch Changes

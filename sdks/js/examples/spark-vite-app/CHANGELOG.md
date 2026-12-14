@@ -1,5 +1,18 @@
 # @buildonspark/spark-vite-app
 
+## 0.0.135
+
+### Patch Changes
+
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+  - @buildonspark/spark-sdk@0.10.0
+
 ## 0.0.134
 
 ### Patch Changes

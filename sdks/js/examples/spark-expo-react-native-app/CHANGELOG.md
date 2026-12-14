@@ -1,5 +1,19 @@
 # my-app
 
+## 1.0.73
+
+### Patch Changes
+
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+  - @buildonspark/spark-sdk@0.10.0
+  - @buildonspark/issuer-sdk@0.1.46
+
 ## 1.0.72
 
 ### Patch Changes

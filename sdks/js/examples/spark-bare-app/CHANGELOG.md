@@ -1,5 +1,19 @@
 # @buildonspark/spark-bare-app
 
+## 0.1.48
+
+### Patch Changes
+
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+- Updated dependencies [637f781]
+  - @buildonspark/spark-sdk@0.10.0
+  - @buildonspark/bare@0.0.78
+
 ## 0.1.47
 
 ### Patch Changes
